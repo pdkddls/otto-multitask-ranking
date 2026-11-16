@@ -35,6 +35,21 @@ OTTO train.jsonl
 - Early stopping 默认依据 Validation 官方 Weighted Recall@20，不用 Test 选 epoch。
 - OTTO 没有 impression log，因此候选集 AUC/PR-AUC 不是曝光 CTR/CVR 指标。
 
+## 任务定义
+
+OTTO 的目标是根据截断的电商会话历史，预测用户后续发生的 `clicks`、`carts` 和 `orders` 商品。系统分别为三类行为生成 Top-20 推荐，并以三类行为加权的 Recall@20 作为整体评价指标。
+
+## 评估协议
+
+- 按会话结束时间划分训练、验证和测试窗口，保留请求发生时已经到达的历史前缀。
+- 使用 expanding-window time-aware OOF 生成召回候选和粗排分数，训练特征只引用当前 query 开始前的事件。
+- 验证集和测试集沿用真实候选生成与粗排流程，不使用未来标签补回被淘汰的正样本。
+- 整体结果报告 Weighted Recall@20，同时报告 clicks、carts、orders 的 Recall@20、NDCG@20 和 MRR@20。
+
+## 全链路工程亮点
+
+通过 History、Covisitation、ItemCF、Word2Vec、Popularity 和 Transition 六路召回扩大候选覆盖，使用 Click、Cart、Order 三个任务级 LambdaRank 粗排器控制候选规模，再由请求级 Transformer 精排模型对候选进行多目标联合打分。
+
 ## AutoDL 部署
 
 ### 1. 配置 Kaggle API
