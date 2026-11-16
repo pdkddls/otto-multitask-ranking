@@ -1,0 +1,63 @@
+seed: 2026
+data:
+  source: synthetic
+  num_sessions: 420
+  num_items: 180
+  min_events: 6
+  max_events: 18
+  holdout_fraction: 0.3
+  min_history: 2
+  val_fraction: 0.15
+  test_fraction: 0.15
+retrieval:
+  history_topk: 20
+  covis_topk: 35
+  itemcf_topk: 35
+  word2vec_topk: 25
+  popularity_topk: 20
+  transition_topk: 25
+  transition_window: 20
+  transition_time_decay_seconds: 3600.0
+  transition_smoothing: 5.0
+  merged_topk: 100
+  max_neighbors: 80
+  oof_folds: 3
+  transition_enabled: true
+rough_rank:
+  enabled: true
+  mode: per_task
+  topk: 25
+  n_estimators: 20
+  n_jobs: 4
+  learning_rate: 0.06
+  max_depth: 5
+  objective: lambdarank
+  allow_fallback: false
+model:
+  name: din_ple
+  use_cross_features: false
+  embedding_dim: 24
+  history_max_len: 30
+  expert_dim: 48
+  num_shared_experts: 2
+  num_task_experts: 1
+  dropout: 0.1
+  ple_levels: 2
+training:
+  epochs: 3
+  batch_size: 256
+  learning_rate: 0.001
+  weight_decay: 1.0e-05
+  task_weights:
+  - 1.0
+  - 1.0
+  - 1.0
+  negative_ratio: 8
+  min_negatives_per_session: 2
+  patience: 2
+  early_stopping_metric: weighted_recall
+evaluation:
+  topk: 20
+
+output:
+  retain_candidates: true

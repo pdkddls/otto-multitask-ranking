@@ -1,0 +1,69 @@
+{
+  "purpose": "CPU shape/cost check only, not a quality or GPU benchmark",
+  "python": "3.12.14",
+  "torch": "2.15.0+cpu",
+  "threads": 1,
+  "device": "cpu",
+  "model_shape": {
+    "num_items": 10000,
+    "dense_dim": 59,
+    "embedding_dim": 32,
+    "model_dim": 128,
+    "num_heads": 8,
+    "history_layers": 4,
+    "cross_layers": 2,
+    "ffn_mult": 4,
+    "history_max_len": 50,
+    "dropout": 0.1
+  },
+  "results": {
+    "v6": {
+      "total_parameters": 1996953,
+      "non_item_embedding_parameters": 1676921,
+      "cases": [
+        {
+          "batch_sessions": 1,
+          "candidates_per_session": 180,
+          "history_length": 50,
+          "eval_repeats": 7,
+          "eval_forward_median_seconds": 0.007052600999486458
+        },
+        {
+          "batch_sessions": 32,
+          "candidates_per_session": 180,
+          "history_length": 50,
+          "eval_repeats": 7,
+          "eval_forward_median_seconds": 0.19682608600032836,
+          "train_forward_backward_median_seconds": 0.6790189800003645,
+          "train_repeats_after_warmup": 3
+        }
+      ]
+    },
+    "v7": {
+      "total_parameters": 2166041,
+      "non_item_embedding_parameters": 1846009,
+      "cases": [
+        {
+          "batch_sessions": 1,
+          "candidates_per_session": 180,
+          "history_length": 50,
+          "eval_repeats": 7,
+          "eval_forward_median_seconds": 0.010906516999966698,
+          "eval_cost_ratio_vs_v6": 1.546453145550254
+        },
+        {
+          "batch_sessions": 32,
+          "candidates_per_session": 180,
+          "history_length": 50,
+          "eval_repeats": 7,
+          "eval_forward_median_seconds": 0.2852519710004344,
+          "train_forward_backward_median_seconds": 1.0904912440000771,
+          "train_repeats_after_warmup": 3,
+          "eval_cost_ratio_vs_v6": 1.4492589716993027,
+          "train_cost_ratio_vs_v6": 1.605980504402825
+        }
+      ]
+    }
+  },
+  "new_over_old_non_item_embedding_parameter_ratio": 1.1008324184621696
+}

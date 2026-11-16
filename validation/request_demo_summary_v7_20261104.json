@@ -1,0 +1,164 @@
+{
+  "synthetic_only": true,
+  "note": "Software demonstration only; metrics and weights are not real OTTO results or a production model.",
+  "model_class": "RequestUnifiedRanker",
+  "model_config": {
+    "name": "request_unified_ranker",
+    "backbone": "request_unified",
+    "unified_model_dim": 128,
+    "unified_num_heads": 8,
+    "unified_history_layers": 4,
+    "unified_cross_layers": 2,
+    "unified_ffn_mult": 4,
+    "time_num_buckets": 32,
+    "candidate_num_tokens": 4,
+    "use_cross_features": true,
+    "embedding_dim": 32,
+    "history_max_len": 50,
+    "dropout": 0.1
+  },
+  "input_sessions": 120,
+  "events": 1107,
+  "train_candidate_rows": 949,
+  "validation_rows": 374,
+  "test_rows": 378,
+  "feature_count": 59,
+  "device": "cpu",
+  "elapsed_seconds": 5.465657954000562,
+  "epochs_completed": 2,
+  "total_parameters": 1846777,
+  "non_embedding_parameters": 1835385,
+  "split_stats": {
+    "input_sessions": 120,
+    "train_sessions": 84,
+    "validation_sessions": 18,
+    "test_sessions": 18,
+    "dropped_boundary_sessions": 0,
+    "validation_cut_ts": 1660084434,
+    "test_cut_ts": 1660102434,
+    "train_max_ts": 1660083326,
+    "validation_min_session_end_ts": 1660084434,
+    "test_min_session_end_ts": 1660102434,
+    "validation_queries_before_cut_dropped": 1,
+    "test_queries_before_cut_dropped": 1,
+    "validation_query_sessions": 17,
+    "test_query_sessions": 17
+  },
+  "example": {
+    "session": 103,
+    "observed_history": [
+      {
+        "aid": 93,
+        "type": "clicks"
+      },
+      {
+        "aid": 97,
+        "type": "clicks"
+      },
+      {
+        "aid": 97,
+        "type": "clicks"
+      },
+      {
+        "aid": 97,
+        "type": "clicks"
+      },
+      {
+        "aid": 97,
+        "type": "clicks"
+      },
+      {
+        "aid": 97,
+        "type": "clicks"
+      }
+    ],
+    "candidate_count": 22,
+    "top5_by_task": {
+      "clicks": [
+        97,
+        93,
+        14,
+        52,
+        2
+      ],
+      "carts": [
+        97,
+        28,
+        4,
+        65,
+        76
+      ],
+      "orders": [
+        97,
+        93,
+        36,
+        54,
+        65
+      ]
+    }
+  },
+  "metrics": {
+    "val_candidate_recall@500_clicks": 1.0,
+    "val_candidate_recall@500_carts": 1.0,
+    "val_candidate_recall@500_orders": 1.0,
+    "test_candidate_recall@500_clicks": 1.0,
+    "test_candidate_recall@500_carts": 1.0,
+    "test_candidate_recall@500_orders": 1.0,
+    "val_rough_recall@60_clicks": 1.0,
+    "val_rough_recall@60_carts": 1.0,
+    "val_rough_recall@60_orders": 1.0,
+    "test_rough_recall@60_clicks": 1.0,
+    "test_rough_recall@60_carts": 1.0,
+    "test_rough_recall@60_orders": 1.0,
+    "val_rough_recall@20_clicks": 1.0,
+    "val_rough_recall@20_carts": 1.0,
+    "val_rough_recall@20_orders": 1.0,
+    "val_rough_weighted_recall@20": 1.0,
+    "test_rough_recall@20_clicks": 1.0,
+    "test_rough_recall@20_carts": 1.0,
+    "test_rough_recall@20_orders": 1.0,
+    "test_rough_weighted_recall@20": 1.0,
+    "val_history_oov_rate": 0.0,
+    "val_candidate_oov_rate": 0.0,
+    "val_truth_oov_rate_clicks": 0.0,
+    "val_truth_oov_rate_carts": 0.0,
+    "val_truth_oov_rate_orders": 0.0,
+    "test_history_oov_rate": 0.05511811023622047,
+    "test_candidate_oov_rate": 0.010582010582010581,
+    "test_truth_oov_rate_clicks": 0.058823529411764705,
+    "test_truth_oov_rate_carts": 0.0,
+    "test_truth_oov_rate_orders": 0.0,
+    "val_recall@20_clicks": 1.0,
+    "val_ndcg@20_clicks": 0.8495609450127241,
+    "val_mrr@20_clicks": 0.8029411764705883,
+    "val_recall@20_carts": 1.0,
+    "val_ndcg@20_carts": 0.5308031558224253,
+    "val_mrr@20_carts": 0.375,
+    "val_recall@20_orders": 1.0,
+    "val_ndcg@20_orders": 1.0,
+    "val_mrr@20_orders": 1.0,
+    "val_weighted_recall@20": 1.0,
+    "test_recall@20_clicks": 1.0,
+    "test_ndcg@20_clicks": 0.8642668273656653,
+    "test_mrr@20_clicks": 0.8186274509803921,
+    "test_recall@20_carts": 0.6666666666666666,
+    "test_ndcg@20_carts": 0.5,
+    "test_mrr@20_carts": 0.4444444444444444,
+    "test_recall@20_orders": 1.0,
+    "test_ndcg@20_orders": 1.0,
+    "test_mrr@20_orders": 1.0,
+    "test_weighted_recall@20": 0.8999999999999999,
+    "val_deep_minus_rough_weighted_recall@20": 0.0,
+    "test_deep_minus_rough_weighted_recall@20": -0.10000000000000009,
+    "recall@20_clicks": 1.0,
+    "ndcg@20_clicks": 0.8642668273656653,
+    "mrr@20_clicks": 0.8186274509803921,
+    "recall@20_carts": 0.6666666666666666,
+    "ndcg@20_carts": 0.5,
+    "mrr@20_carts": 0.4444444444444444,
+    "recall@20_orders": 1.0,
+    "ndcg@20_orders": 1.0,
+    "mrr@20_orders": 1.0,
+    "weighted_recall@20": 0.8999999999999999
+  }
+}

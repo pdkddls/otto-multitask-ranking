@@ -1,0 +1,61 @@
+seed: 2026
+data:
+  source: otto
+  path: data/train_sample_400000.jsonl
+  format: jsonl
+  max_sessions: 10000
+  holdout_fraction: 0.2
+  min_history: 2
+  val_fraction: 0.15
+  test_fraction: 0.15
+retrieval:
+  history_topk: 20
+  covis_topk: 50
+  itemcf_topk: 50
+  word2vec_topk: 30
+  popularity_topk: 20
+  transition_topk: 30
+  transition_window: 20
+  transition_time_decay_seconds: 3600.0
+  transition_smoothing: 5.0
+  merged_topk: 150
+  max_neighbors: 100
+  oof_folds: 2
+  transition_enabled: true
+rough_rank:
+  enabled: true
+  mode: per_task
+  topk: 40
+  n_estimators: 30
+  n_jobs: 4
+  learning_rate: 0.05
+  max_depth: 6
+  objective: lambdarank
+  allow_fallback: false
+model:
+  name: din_ple
+  embedding_dim: 24
+  history_max_len: 40
+  expert_dim: 64
+  num_shared_experts: 2
+  num_task_experts: 1
+  ple_levels: 2
+  dropout: 0.1
+training:
+  epochs: 3
+  batch_size: 512
+  learning_rate: 0.001
+  weight_decay: 1.0e-05
+  task_weights:
+  - 1.0
+  - 1.0
+  - 1.0
+  negative_ratio: 10
+  min_negatives_per_session: 2
+  patience: 2
+  early_stopping_metric: weighted_recall
+evaluation:
+  topk: 20
+
+output:
+  retain_candidates: false

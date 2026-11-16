@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "otto-multitask-ranking"
+version = "0.1.0"
+description = "OTTO multi-objective end-to-end recommender with multi-recall, LambdaRank coarse ranking and request-level Transformer ranking"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

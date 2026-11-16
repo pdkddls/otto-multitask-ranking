@@ -1,0 +1,15 @@
+{
+  "torch": "2.5.1+cpu",
+  "logits": [
+    18.0,
+    25.0,
+    20.0
+  ],
+  "sigmoid": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "current_recall_at_1": 0.0,
+  "logit_recall_at_1": 1.0
+}

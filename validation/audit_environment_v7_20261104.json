@@ -1,0 +1,21 @@
+{
+  "validated_utc": "2026-11-03T16:41:16.074401+00:00",
+  "python": "3.12.14",
+  "tests": {
+    "passed": 35,
+    "failed": 0,
+    "command": "python -m pytest -q",
+    "xml": "pytest_results_v7_20261104.xml"
+  },
+  "cli_demo": {
+    "command": "python scripts/run_demo.py --config configs/request_unified.yaml --sessions 120 --items 100 --epochs 2 --output artifacts/request_demo",
+    "summary": "request_demo_summary_v7_20261104.json"
+  },
+  "cost_check": "cost_check_time_autosplit_20261104.json",
+  "limitations": [
+    "CPU only; no CUDA verification",
+    "Synthetic data only; real OTTO quality unverified",
+    "Synthetic precision ranker did not beat LambdaRank Top-20 reference",
+    "CPU cost check is not production latency, GPU speed or a scaling-law experiment"
+  ]
+}

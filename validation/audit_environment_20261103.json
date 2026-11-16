@@ -1,0 +1,21 @@
+{
+  "numpy": "1.26.4",
+  "pandas": "2.2.3",
+  "scipy": "1.15.3",
+  "sklearn": "1.8.0",
+  "torch": "2.15.0+cpu",
+  "lightgbm": "4.7.0",
+  "gensim": "4.4.0",
+  "pytest": "8.4.2",
+  "cuda_available": false,
+  "tests": {
+    "name": "pytest",
+    "errors": "0",
+    "failures": "0",
+    "skipped": "0",
+    "tests": "32",
+    "time": "5.719",
+    "timestamp": "2026-11-03T16:52:30.394067+01:00",
+    "hostname": "24cc1f76632e"
+  }
+}

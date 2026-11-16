@@ -1,0 +1,41 @@
+{
+  "validated_utc": "2026-11-04T15:42:21.381906+00:00",
+  "versions": {
+    "numpy": "1.26.4",
+    "pandas": "2.2.3",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.8.0",
+    "lightgbm": "4.7.0",
+    "gensim": "4.4.0",
+    "pytest": "9.2.0",
+    "python": "3.12.14",
+    "torch": "2.5.1+cpu"
+  },
+  "device": "cpu",
+  "cuda_available": false,
+  "tests": {
+    "passed": 42,
+    "failed": 0,
+    "xml": "pytest_results_v8_20261104.xml"
+  },
+  "fixes": [
+    "Raw task logits used consistently for epoch selection, final ranking and exported recommendations",
+    "Deterministic item-ID tie break in coarse selection and ranking",
+    "Flat validation scores restored to source candidate row order",
+    "Project-root ignore rules preserve src/data in Git"
+  ],
+  "extra_checks": {
+    "v7_checkpoint_strict_load_and_finite_forward": "passed",
+    "v8_ranking_checkpoint_metadata": "passed",
+    "git_source_inclusion": "passed",
+    "word2vec_cross_process_hash_seed_check": "no difference reproduced with gensim 4.4.0"
+  },
+  "final_model_configuration_unchanged": true,
+  "synthetic_demo": "request_demo_summary_v8_20261104.json",
+  "limitations": [
+    "No real OTTO dataset or quality validation",
+    "No CUDA memory/throughput validation",
+    "Synthetic final ranker did not beat existing LambdaRank Top-20 reference",
+    "Current torch version differs from v7 audit; run times cannot establish a speedup"
+  ]
+}
