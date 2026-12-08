@@ -1,0 +1,134 @@
+# Full OTTO production config tuned for AutoDL single RTX 4090/3090 (24GB VRAM, 60-120GB RAM).
+# Retrieval assets fit on ALL events before each window cut; ranking queries are subsampled.
+# On 120GB+ RAM machines you may raise train_query_fraction / eval_query_fraction to 0.25.
+seed: 2026
+cache_stages: true
+
+data:
+  source: parquet
+  path: data/otto_train.parquet
+
+split:
+  day_seconds: 86400
+  train_window:
+    asset_end_day: 14
+    query_start_day: 14
+    query_end_day: 21
+  eval_window:
+    asset_end_day: 21
+    query_start_day: 21
+    query_end_day: 28
+  # 10% of week 3 (~320K train sessions) and 10% of week 4 (~160K val + ~160K test sessions).
+  train_query_fraction: 0.10
+  eval_query_fraction: 0.10
+  val_share: 0.5
+  truncation: random
+  # Also evaluates the legacy v1 80%-cut protocol for side-by-side comparison.
+  eval_protocols: [random, fraction]
+  holdout_fraction: 0.2
+  min_history: 2
+
+retrieval:
+  max_query_history: 30
+  max_candidates: 300
+  pop_days: 7
+  quotas:
+    hist: 50
+    covis_clicks: 50
+    covis_co: 50
+    covis_b2b: 40
+    trans: 40
+    swing: 30
+    sasrec: 50
+    pop: 20
+  matrices:
+    topk: 40
+    n_parts: 8
+    chunk_sessions: 400000
+    tail: 30
+  swing:
+    enabled: true
+    alpha: 1.0
+    topk: 30
+    n_parts: 32
+    max_users_per_item: 25
+    max_items_per_user: 25
+    recent_days: 7
+  sasrec:
+    enabled: true
+    dim: 64
+    num_heads: 4
+    num_layers: 2
+    max_len: 50
+    min_item_count: 3
+    max_train_sessions: 1500000
+    epochs: 4
+    batch_size: 1024
+    infer_batch_size: 2048
+    item_chunk_size: 250000
+    num_negatives: 512
+    learning_rate: 0.002
+    temperature: 0.07
+
+features:
+  cross_recent_n: 8
+
+pre_rank:
+  enabled: true
+  topk_per_task:
+    clicks: 60
+    carts: 50
+    orders: 40
+  temperature: 1.5
+  pass_scores_to_ranker: false
+  hidden_dims: [128, 64]
+  dropout: 0.1
+  epochs: 12
+  batch_size: 512
+  learning_rate: 0.002
+  patience: 3
+  task_weights: [0.2, 0.35, 0.45]
+  distill:
+    enabled: true
+    alpha: 0.4
+    teacher_temperature: 0.5
+    student_temperature: 1.0
+    epochs: 3
+
+ranking:
+  blend_mode: zscore
+  lgbm:
+    enabled: true
+    n_estimators: 1200
+    learning_rate: 0.04
+    num_leaves: 63
+    max_depth: -1
+    min_child_samples: 60
+    subsample: 0.8
+    colsample_bytree: 0.8
+    early_stopping_rounds: 60
+    n_jobs: 8
+  hstu:
+    enabled: true
+    embedding_dim: 32
+    model_dim: 128
+    num_heads: 4
+    history_layers: 3
+    cross_layers: 2
+    list_layers: 1
+    ffn_mult: 2
+    history_max_len: 50
+    num_time_buckets: 32
+    num_shared_experts: 2
+    num_task_experts: 2
+    min_item_count: 3
+    dropout: 0.1
+    epochs: 10
+    batch_size: 128
+    learning_rate: 0.001
+    weight_decay: 0.0001
+    patience: 3
+    task_weights: [0.15, 0.30, 0.55]
+
+evaluation:
+  topk: 20

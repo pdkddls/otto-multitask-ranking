@@ -1,669 +1,361 @@
+"""End-to-end OTTO cascade pipeline: Recall -> COLD Pre-ranking -> GBDT + HSTU Ranking.
+
+Memory discipline:
+The train window's RetrievalAssets are freed before the eval window's assets are fitted,
+and eval assets are freed before precision-ranker training starts. Stage parquets are
+optionally cached so long runs can resume after any completed stage.
+"""
 from __future__ import annotations
 
+import gc
+import hashlib
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-import numpy as np
-import pandas as pd
-import torch
-from sklearn.preprocessing import StandardScaler
-from torch.utils.data import DataLoader
+import polars as pl
 
 from src.config import set_seed
-from src.data.otto import (
-    build_ground_truth,
-    filter_queries_after_cut,
-    global_temporal_session_split,
-    temporal_session_split,
+from src.data.split import QuerySet, attach_labels, build_windows
+from src.evaluation.metrics import candidate_coverage, evaluate_ranking
+from src.features.build import (
+    ItemStats,
+    build_prerank_features,
+    build_ranker_features,
+    feature_columns,
 )
-from src.evaluation.metrics import TASKS, TASK_WEIGHTS, multi_objective_metrics, recall_at_k
-from src.features.build_features import (
-    build_candidate_features,
-    dense_feature_columns,
-    drop_cross_features,
-)
-from src.models.din_ple import DINMultiTaskModel
-from src.models.request_ranker import RequestUnifiedRanker
-from src.rankers.gbdt import GBDTCoarseRanker
-from src.retrieval.covisitation import CovisitationRecall
-from src.retrieval.history import history_recall
-from src.retrieval.itemcf import ItemCFRecall
-from src.retrieval.merge import merge_recall_frames
-from src.retrieval.popularity import popularity_recall
-from src.retrieval.word2vec import Word2VecRecall
-from src.retrieval.transition import TransitionRecall
-from src.training.dataset import (
-    ItemVocab,
-    RankingDataset,
-    SessionRankingDataset,
-    downsample_negatives,
-    session_ranking_collate,
-)
-from src.training.train import predict_model, train_model
+from src.prerank.cold import COLDPreRanker, oof_prerank_select, select_prerank_candidates
+from src.ranking.blend import apply_blend, fit_blend_weights
+from src.ranking.gbdt import LightGBMPrecisionRanker
+from src.ranking.hstu_ranker import HSTUPrecisionRanker
+from src.retrieval.merge import RetrievalAssets
+from src.utils import LOGGER, TASKS, ParquetCache, save_json, session_hash_fraction, timer
 
 
 @dataclass
-class PipelineArtifacts:
-    metrics: dict[str, float]
-    train_info: dict[str, Any]
-    candidates: pd.DataFrame
-    predictions: pd.DataFrame  # untouched temporal test predictions
-    validation_predictions: pd.DataFrame
-    feature_columns: list[str]
-    model: torch.nn.Module
-    vocab: ItemVocab
-    scaler: StandardScaler
-    split_stats: dict[str, int]
+class CascadeResult:
+    metrics: dict[str, Any]
+    blend_weights: dict[str, float]
+    feature_importance: dict[str, list[tuple[str, float]]]
+    test_predictions: pl.DataFrame
 
 
-class RecallBundle:
-    def __init__(self, reference_events: pd.DataFrame, cfg: dict[str, Any], seed: int) -> None:
-        rcfg = cfg["retrieval"]
-        self.rcfg = rcfg
-        self.reference_events = reference_events
-        self.covis = CovisitationRecall(rcfg["max_neighbors"]).fit(reference_events)
-        self.itemcf = ItemCFRecall(rcfg["max_neighbors"]).fit(reference_events)
-        self.w2v = Word2VecRecall(seed=seed).fit(reference_events)
-        self.transition_enabled = bool(rcfg.get("transition_enabled", True))
-        self.transition = None
-        if self.transition_enabled:
-            self.transition = TransitionRecall(
-                max_neighbors=rcfg["max_neighbors"],
-                window=int(rcfg.get("transition_window", 20)),
-                time_decay_seconds=float(rcfg.get("transition_time_decay_seconds", 3600.0)),
-                smoothing=float(rcfg.get("transition_smoothing", 5.0)),
-            ).fit(reference_events)
-
-    def recall(self, query_history: pd.DataFrame) -> pd.DataFrame:
-        rcfg = self.rcfg
-        query_sessions = query_history["session"].drop_duplicates().tolist()
-        transition_frame = (
-            self.transition.recall(query_history, int(rcfg.get("transition_topk", 100)))
-            if self.transition is not None
-            else pd.DataFrame(columns=["session", "aid", "score_trans", "trans_score_carts", "trans_score_orders"])
-        )
-        frames = [
-            history_recall(query_history, rcfg["history_topk"]),
-            self.covis.recall(query_history, rcfg["covis_topk"]),
-            self.itemcf.recall(query_history, rcfg["itemcf_topk"]),
-            self.w2v.recall(query_history, rcfg["word2vec_topk"]),
-            transition_frame,
-            popularity_recall(self.reference_events, rcfg["popularity_topk"], query_sessions),
-        ]
-        return merge_recall_frames(frames, rcfg["merged_topk"])
-
-
-def _session_time_meta(events: pd.DataFrame) -> pd.DataFrame:
-    return (
-        events.groupby("session", sort=False)["ts"]
-        .agg(session_start="min", session_end="max")
-        .reset_index()
-        .sort_values(["session_start", "session_end", "session"], kind="stable")
-        .reset_index(drop=True)
-    )
-
-
-def _time_aware_query_blocks(
-    train_events: pd.DataFrame,
-    train_history: pd.DataFrame,
-    n_folds: int,
-) -> list[tuple[int, set[int], set[int]]]:
-    """Expanding-window blocks for retrieval OOF.
-
-    The first chronological block is warm-up/reference only.  Each later block
-    is queried using global retrieval assets fitted only on sessions that ended
-    strictly before that block begins.
-    """
-    eligible = set(map(int, train_history["session"].unique().tolist()))
-    meta = _session_time_meta(train_events)
-    query_meta = meta[meta["session"].isin(eligible)].copy()
-    if len(query_meta) < 4:
-        raise ValueError("Too few eligible training sessions for time-aware OOF")
-
-    n_folds = max(2, min(int(n_folds), len(query_meta) - 1))
-    # n_folds query blocks + one warm-up block.
-    index_parts = np.array_split(np.arange(len(query_meta)), n_folds + 1)
-    parts = [query_meta.iloc[idx].copy() for idx in index_parts if len(idx)]
-    blocks: list[tuple[int, set[int], set[int]]] = []
-    for fold_idx, query_part in enumerate(parts[1:], start=1):
-        query_ids = set(map(int, query_part["session"].tolist()))
-        query_start = int(query_part["session_start"].min())
-        reference_ids = set(
-            map(int, meta.loc[meta["session_end"] < query_start, "session"].tolist())
-        )
-        # Never allow a query session to fit the global retrieval models.
-        reference_ids -= query_ids
-        if not reference_ids or not query_ids:
-            continue
-        blocks.append((fold_idx, reference_ids, query_ids))
-    if len(blocks) < 2:
-        raise ValueError(
-            "Time-aware OOF produced fewer than two query blocks; use a larger or more time-diverse sample"
-        )
-    return blocks
-
-
-def _build_time_oof_training_frame(
-    train_events: pd.DataFrame,
-    train_history: pd.DataFrame,
-    truth: dict[int, dict[str, set[int]]],
-    cfg: dict[str, Any],
-    seed: int,
-) -> pd.DataFrame:
-    n_folds = int(cfg["retrieval"].get("oof_folds", 3))
-    blocks = _time_aware_query_blocks(train_events, train_history, n_folds)
-    frames: list[pd.DataFrame] = []
-    session_meta = _session_time_meta(train_events).set_index("session")
-
-    for fold_idx, reference_ids, query_ids in blocks:
-        reference_events = train_events[train_events["session"].isin(reference_ids)].reset_index(drop=True)
-        query_history = train_history[train_history["session"].isin(query_ids)].reset_index(drop=True)
-        if reference_events.empty or query_history.empty:
-            continue
-        recall_bundle = RecallBundle(reference_events, cfg, seed + fold_idx)
-        candidates = recall_bundle.recall(query_history)
-        fold_frame = build_candidate_features(
-            candidates,
-            query_history,
-            truth,
-            item_history=reference_events,
-        )
-        query_start_ts = int(session_meta.loc[list(query_ids), "session_start"].min())
-        fold_frame["_meta_oof_fold"] = int(fold_idx)
-        fold_frame["_meta_query_start_ts"] = query_start_ts
-        fold_frame["_meta_session_end_ts"] = fold_frame["session"].map(session_meta["session_end"]).astype("int64")
-        frames.append(fold_frame)
-
-    if len(frames) < 2:
-        raise ValueError("Time-aware OOF candidate generation produced too few training frames")
-    return pd.concat(frames, ignore_index=True)
-
-
-def _make_rough_rankers(
-    frame: pd.DataFrame,
-    feature_cols: list[str],
-    rough_cfg: dict[str, Any],
-    seed: int,
-) -> dict[str, GBDTCoarseRanker]:
-    mode = str(rough_cfg.get("mode", "per_task")).lower()
-    common = dict(
-        feature_columns=feature_cols,
-        n_estimators=rough_cfg["n_estimators"],
-        learning_rate=rough_cfg["learning_rate"],
-        max_depth=rough_cfg["max_depth"],
-        objective=rough_cfg.get("objective", "lambdarank"),
-        allow_fallback=bool(rough_cfg.get("allow_fallback", False)),
-        n_jobs=int(rough_cfg.get("n_jobs", 4)),
-    )
-    if mode == "per_task":
-        return {
-            task: GBDTCoarseRanker(**common, seed=seed + i, relevance_task=task).fit(frame)
-            for i, task in enumerate(TASKS)
-        }
-    if mode == "unified":
-        return {"unified": GBDTCoarseRanker(**common, seed=seed).fit(frame)}
-    raise ValueError(f"Unknown rough_rank.mode: {mode}")
-
-
-def _score_and_select_rough(
-    frame: pd.DataFrame,
-    rankers: dict[str, GBDTCoarseRanker],
-    topk: int,
-) -> tuple[pd.DataFrame, list[str], dict[str, str]]:
-    """Score candidates and select a label-free top-k union."""
-    out = frame.copy().reset_index(drop=True)
-    out["_row_id"] = np.arange(len(out), dtype=np.int64)
-    score_cols: list[str] = []
-    task_score_col: dict[str, str] = {}
-    selected_ids: set[int] = set()
-
-    if "unified" in rankers:
-        col = "rough_score"
-        out[col] = rankers["unified"].predict(out)
-        score_cols.append(col)
-        for task in TASKS:
-            task_score_col[task] = col
-        chosen = (
-            out.sort_values(["session", col, "aid"], ascending=[True, False, True], kind="stable")
-            .groupby("session", sort=False)
-            .head(topk)
-        )
-        selected_ids.update(map(int, chosen["_row_id"].tolist()))
-    else:
-        for task in TASKS:
-            col = f"rough_score_{task}"
-            out[col] = rankers[task].predict(out)
-            score_cols.append(col)
-            task_score_col[task] = col
-            chosen = (
-                out.sort_values(["session", col, "aid"], ascending=[True, False, True], kind="stable")
-                .groupby("session", sort=False)
-                .head(topk)
-            )
-            selected_ids.update(map(int, chosen["_row_id"].tolist()))
-        # Useful generic feature while final evaluation still ranks per task.
-        out["rough_score"] = (
-            0.1 * out["rough_score_clicks"]
-            + 0.3 * out["rough_score_carts"]
-            + 0.6 * out["rough_score_orders"]
-        )
-        score_cols.append("rough_score")
-
-    selected = out[out["_row_id"].isin(selected_ids)].drop(columns=["_row_id"])
-    return selected.reset_index(drop=True), score_cols, task_score_col
-
-
-def _build_time_oof_rough_training_frame(
-    train_frame: pd.DataFrame,
-    feature_cols: list[str],
-    rough_cfg: dict[str, Any],
-    seed: int,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Generate out-of-sample rough scores for the deep-ranker training set.
-
-    For fold f, the coarse ranker is trained only on earlier candidate folds.
-    The first candidate fold is therefore warm-up for the rough ranker and is
-    not used to train the downstream deep ranker.
-    """
-    folds = sorted(map(int, train_frame["_meta_oof_fold"].unique().tolist()))
-    selected_parts: list[pd.DataFrame] = []
-    rough_feature_cols: list[str] | None = None
-    for fold in folds:
-        current = train_frame[train_frame["_meta_oof_fold"] == fold]
-        if current.empty:
-            continue
-        # A prior start-time block can contain long sessions that finish after
-        # the current block begins. Their labels were not yet observable then,
-        # so they must not train this fold's rough ranker.
-        current_start_ts = int(current["_meta_query_start_ts"].min())
-        prior = train_frame[
-            (train_frame["_meta_oof_fold"] < fold)
-            & (train_frame["_meta_session_end_ts"] < current_start_ts)
-        ]
-        if prior.empty:
-            continue
-        rankers = _make_rough_rankers(prior, feature_cols, rough_cfg, seed + 100 * fold)
-        selected, score_cols, _ = _score_and_select_rough(current, rankers, int(rough_cfg["topk"]))
-        rough_feature_cols = score_cols
-        selected_parts.append(selected)
-    if not selected_parts or rough_feature_cols is None:
-        raise ValueError("Could not create time-aware OOF rough-ranker scores")
-    return pd.concat(selected_parts, ignore_index=True), rough_feature_cols
-
-
-def _standardize_frames(
-    train_frame: pd.DataFrame,
-    other_frames: list[pd.DataFrame],
-    feature_cols: list[str],
-) -> StandardScaler:
-    scaler = StandardScaler()
-    train_scaled = scaler.fit_transform(train_frame[feature_cols]).astype(np.float32)
-    for idx, column in enumerate(feature_cols):
-        train_frame[column] = train_scaled[:, idx]
-    for frame in other_frames:
-        scaled = scaler.transform(frame[feature_cols]).astype(np.float32)
-        for idx, column in enumerate(feature_cols):
-            frame[column] = scaled[:, idx]
-    return scaler
-
-
-def _prediction_frame(frame: pd.DataFrame, pred: dict[str, np.ndarray]) -> pd.DataFrame:
-    """Build exported scores from raw logits, preserving ordering precision."""
-    predictions = frame[["session", "aid", *(f"y_{t}" for t in TASKS)]].copy()
-    for task in TASKS:
-        predictions[f"logit_{task}"] = pred[task]
-        predictions[f"p_{task}"] = torch.sigmoid(torch.as_tensor(pred[task])).numpy()
-    predictions["final_score"] = (
-        0.1 * predictions["p_clicks"]
-        + 0.3 * predictions["p_carts"]
-        + 0.6 * predictions["p_orders"]
-    )
-    # Legacy auxiliary score only. Official OTTO evaluation ranks each task
-    # by logit_<task>, then combines the three Recall values, not probabilities.
-    return predictions
-
-
-def _candidate_recall_metrics(
-    frame: pd.DataFrame,
-    truth: dict[int, dict[str, set[int]]],
-    score_col_by_task: dict[str, str],
+def _eval_stage_metrics(
+    frame: pl.DataFrame,
+    qs: QuerySet,
+    score_prefix: str,
     k: int,
-    prefix: str,
+    label_prefix: str,
 ) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for task in TASKS:
-        out[f"{prefix}recall@{k}_{task}"] = recall_at_k(
-            frame, truth, score_col_by_task[task], task, k
-        )
-    return out
+    return evaluate_ranking(frame, qs.labels, {t: f"{score_prefix}_{t}" for t in TASKS}, k=k, prefix=label_prefix)
 
 
+def _cache_fingerprint(cfg: dict[str, Any]) -> str:
+    """Hash stage-affecting config keys so parameter edits never read stale stage caches."""
+    key_cfg = {
+        "seed": cfg.get("seed"),
+        "data": cfg.get("data"),
+        "split": cfg.get("split"),
+        "retrieval": cfg.get("retrieval"),
+        "features": cfg.get("features"),
+        "pre_rank": {k: v for k, v in cfg.get("pre_rank", {}).items() if k != "distill"},
+    }
+    blob = json.dumps(key_cfg, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:10]
 
 
-def _oov_diagnostics(
-    vocab: ItemVocab,
-    history: pd.DataFrame,
-    frame: pd.DataFrame,
-    truth: dict[int, dict[str, set[int]]],
-    prefix: str,
-) -> dict[str, float]:
-    known = set(vocab.aid_to_idx)
-    out: dict[str, float] = {}
-    out[f"{prefix}history_oov_rate"] = (
-        float((~history["aid"].isin(known)).mean()) if len(history) else 0.0
-    )
-    out[f"{prefix}candidate_oov_rate"] = (
-        float((~frame["aid"].isin(known)).mean()) if len(frame) else 0.0
-    )
-    for task in TASKS:
-        total = 0
-        oov = 0
-        for labels in truth.values():
-            for aid in labels.get(task, set()):
-                total += 1
-                oov += int(int(aid) not in known)
-        out[f"{prefix}truth_oov_rate_{task}"] = oov / total if total else 0.0
-    return out
+def _oof_lgbm_teacher(
+    train_rich: pl.DataFrame,
+    ranker_cols: list[str],
+    lgbm_cfg: dict[str, Any],
+    seed: int,
+) -> pl.DataFrame:
+    """Generate out-of-fold LightGBM scores on train_rich so distillation never uses memorised GBDT margins."""
+    is_f0 = session_hash_fraction("session", seed + 211) < 0.5
+    f0, f1 = train_rich.filter(is_f0), train_rich.filter(~is_f0)
+    if f0.height == 0 or f1.height == 0:
+        return LightGBMPrecisionRanker(ranker_cols, lgbm_cfg, seed=seed).fit(train_rich).score(train_rich)
+    oof_cfg = dict(lgbm_cfg)
+    oof_cfg["n_estimators"] = min(int(lgbm_cfg.get("n_estimators", 800)), 400)
+    parts = []
+    for i, (fit_df, score_df) in enumerate(((f0, f1), (f1, f0))):
+        m = LightGBMPrecisionRanker(ranker_cols, oof_cfg, seed=seed + 500 + i).fit(fit_df)
+        parts.append(m.score(score_df))
+    return pl.concat(parts).sort(["session", "aid"])
 
-def run_pipeline(events: pd.DataFrame, cfg: dict[str, Any]) -> PipelineArtifacts:
+
+def run_cascade(events: pl.DataFrame, cfg: dict[str, Any], output_dir: str | Path) -> CascadeResult:
     seed = int(cfg.get("seed", 2026))
     set_seed(seed)
-    dcfg = cfg["data"]
-
-    # 1) Global chronological split first. No later-period event may fit an
-    # earlier-period retrieval model or feature statistic.
-    train_events, val_events, test_events, split_stats = global_temporal_session_split(
-        events,
-        val_fraction=float(dcfg.get("val_fraction", 0.15)),
-        test_fraction=float(dcfg.get("test_fraction", 0.15)),
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache = ParquetCache(
+        out_dir / "cache" / _cache_fingerprint(cfg),
+        enabled=bool(cfg.get("cache_stages", True)),
     )
+    eval_k = int(cfg.get("evaluation", {}).get("topk", 20))
+    pre_cfg = cfg["pre_rank"]
+    pre_enabled = bool(pre_cfg.get("enabled", True))
+    pre_topk = pre_cfg.get("topk_per_task", 60)
+    recent_n = int(cfg.get("features", {}).get("cross_recent_n", 8))
 
-    # 2) Within each split, emulate a truncated online session.
-    holdout = float(dcfg["holdout_fraction"])
-    min_history = int(dcfg.get("min_history", 2))
-    train_history, train_future = temporal_session_split(train_events, holdout, min_history)
-    val_history, val_future = temporal_session_split(val_events, holdout, min_history)
-    test_history, test_future = temporal_session_split(test_events, holdout, min_history)
-    val_history, val_future, val_before_cut = filter_queries_after_cut(
-        val_history, val_future, split_stats["validation_cut_ts"]
-    )
-    test_history, test_future, test_before_cut = filter_queries_after_cut(
-        test_history, test_future, split_stats["test_cut_ts"]
-    )
-    if val_history.empty or test_history.empty:
-        raise ValueError(
-            "Temporal split has no validation/test queries whose observed prefix reaches the split boundary. "
-            "Use a larger sample or inspect the timestamp distribution."
-        )
-    split_stats["validation_queries_before_cut_dropped"] = int(val_before_cut)
-    split_stats["test_queries_before_cut_dropped"] = int(test_before_cut)
-    split_stats["validation_query_sessions"] = int(val_history["session"].nunique())
-    split_stats["test_query_sessions"] = int(test_history["session"].nunique())
-    train_truth = build_ground_truth(train_future)
-    val_truth = build_ground_truth(val_future)
-    test_truth = build_ground_truth(test_future)
+    with timer("build temporal windows"):
+        windows = build_windows(events, cfg)
 
-    # 3) Retrieval training candidates: expanding-window, time-aware OOF.
-    train_candidates = _build_time_oof_training_frame(
-        train_events, train_history, train_truth, cfg, seed
-    )
-    train_candidate_rows_before_rough = int(len(train_candidates))
-    # 4) Validation/test retrieval assets are frozen on the complete training
-    # period, which is entirely earlier than both evaluation periods.
-    frozen_recall = RecallBundle(train_events, cfg, seed)
-    val_candidates_raw = frozen_recall.recall(val_history)
-    val_frame = build_candidate_features(
-        val_candidates_raw, val_history, val_truth, item_history=train_events
-    )
-    del val_candidates_raw
-    test_candidates_raw = frozen_recall.recall(test_history)
-    test_frame = build_candidate_features(
-        test_candidates_raw, test_history, test_truth, item_history=train_events
-    )
-    del test_candidates_raw, frozen_recall
-    if not bool(cfg.get("model", {}).get("use_cross_features", True)):
-        train_candidates = drop_cross_features(train_candidates)
-        val_frame = drop_cross_features(val_frame)
-        test_frame = drop_cross_features(test_frame)
-    base_feature_cols = dense_feature_columns(train_candidates)
-    # These full event tables are no longer needed once retrieval/features are built.
-    del train_events, val_events, test_events, train_future, val_future, test_future, train_truth
-
-    metrics: dict[str, float] = {}
-    merged_topk = int(cfg["retrieval"]["merged_topk"])
-    metrics.update(
-        _candidate_recall_metrics(
-            val_frame,
-            val_truth,
-            {task: "recall_score" for task in TASKS},
-            merged_topk,
-            "val_candidate_",
-        )
-    )
-    metrics.update(
-        _candidate_recall_metrics(
-            test_frame,
-            test_truth,
-            {task: "recall_score" for task in TASKS},
-            merged_topk,
-            "test_candidate_",
-        )
-    )
-
-    # 5) Coarse ranker. Deep-ranker training receives only out-of-sample rough
-    # scores; val/test receive scores from rankers fit on all training candidates.
-    rough_cfg = cfg["rough_rank"]
-    if rough_cfg.get("enabled", True):
-        deep_train_frame, rough_score_cols = _build_time_oof_rough_training_frame(
-            train_candidates, base_feature_cols, rough_cfg, seed
-        )
-        final_rough_rankers = _make_rough_rankers(
-            train_candidates, base_feature_cols, rough_cfg, seed + 999
-        )
-        del train_candidates
-        val_frame, final_score_cols, val_task_score_cols = _score_and_select_rough(
-            val_frame, final_rough_rankers, int(rough_cfg["topk"])
-        )
-        test_frame, _, test_task_score_cols = _score_and_select_rough(
-            test_frame, final_rough_rankers, int(rough_cfg["topk"])
-        )
-        del final_rough_rankers
-        # Keep the same dense columns between training and evaluation.
-        if set(rough_score_cols) != set(final_score_cols):
-            raise RuntimeError("OOF and final rough-ranker feature columns differ")
-        feature_cols = base_feature_cols + rough_score_cols
-        rough_k = int(rough_cfg["topk"])
-        metrics.update(
-            _candidate_recall_metrics(
-                val_frame, val_truth, val_task_score_cols, rough_k, "val_rough_"
-            )
-        )
-        metrics.update(
-            _candidate_recall_metrics(
-                test_frame, test_truth, test_task_score_cols, rough_k, "test_rough_"
-            )
-        )
-        # Use the same K as deep ranking, on the same frozen candidate set.
-        # Reuses existing scores; no extra baseline training or test tuning.
-        evaluation_k = int(cfg["evaluation"]["topk"])
-        for prefix, frame, truth, score_cols in [
-            ("val_rough_", val_frame, val_truth, val_task_score_cols),
-            ("test_rough_", test_frame, test_truth, test_task_score_cols),
-        ]:
-            rough_metrics = _candidate_recall_metrics(frame, truth, score_cols, evaluation_k, prefix)
-            rough_metrics[f"{prefix}weighted_recall@{evaluation_k}"] = sum(
-                TASK_WEIGHTS[task] * rough_metrics[f"{prefix}recall@{evaluation_k}_{task}"]
-                for task in TASKS
-            )
-            metrics.update(rough_metrics)
-    else:
-        deep_train_frame = train_candidates
-        feature_cols = base_feature_cols
-        del train_candidates
-
-    # 6) Session-aware negative sampling; scaler is fitted only on deep-train.
-    deep_train_frame = downsample_negatives(
-        deep_train_frame,
-        cfg["training"]["negative_ratio"],
-        seed,
-        min_negatives_per_session=int(cfg["training"].get("min_negatives_per_session", 2)),
-    )
-    scaler = _standardize_frames(deep_train_frame, [val_frame, test_frame], feature_cols)
-
-    # 7) Vocabulary is built from training-side observable information only.
-    vocab = ItemVocab.build(train_history, deep_train_frame)
-    metrics.update(_oov_diagnostics(vocab, val_history, val_frame, val_truth, "val_"))
-    metrics.update(_oov_diagnostics(vocab, test_history, test_frame, test_truth, "test_"))
-    max_len = int(cfg["model"]["history_max_len"])
-    train_candidate_rows_for_deep = int(len(deep_train_frame))
-    validation_candidate_rows = int(len(val_frame))
-    test_candidate_rows = int(len(test_frame))
-    retain_candidates = bool(cfg.get("output", {}).get("retain_candidates", False))
-    if retain_candidates:
-        candidate_artifact = pd.concat(
-            [
-                deep_train_frame.assign(split="train"),
-                val_frame.assign(split="validation"),
-                test_frame.assign(split="test"),
-            ],
-            ignore_index=True,
-        )
-    else:
-        candidate_artifact = pd.DataFrame()
-
-    mcfg = cfg["model"]
-    request_level = str(mcfg.get("backbone", "din")).lower() == "request_unified"
-    dataset_cls = SessionRankingDataset if request_level else RankingDataset
-    train_ds = dataset_cls(deep_train_frame, train_history, feature_cols, vocab, max_len)
-    val_ds = dataset_cls(val_frame, val_history, feature_cols, vocab, max_len)
-    test_ds = dataset_cls(test_frame, test_history, feature_cols, vocab, max_len)
-    # Dataset objects now hold compact metadata plus NumPy feature arrays.
-    # Release large intermediate DataFrames before neural training.
-    del deep_train_frame, val_frame, test_frame, train_history, val_history, test_history
-    batch_size = int(cfg["training"]["batch_size"])
-    generator = torch.Generator().manual_seed(seed)
-    loader_kwargs = {"collate_fn": session_ranking_collate} if request_level else {}
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        generator=generator,
-        **loader_kwargs,
-    )
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, **loader_kwargs)
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, **loader_kwargs)
-
-    strategy_prefixes = (
-        "score_",
-        "norm_",
-        "hit_",
-        "trans_",
-        "rough_score",
-        "recall_score",
-    )
-    strategy_feature_indices = [
-        idx
-        for idx, column in enumerate(feature_cols)
-        if column.startswith(strategy_prefixes)
-    ]
-    if request_level:
-        model = RequestUnifiedRanker(
-            num_items=vocab.size,
-            dense_dim=len(feature_cols),
-            embedding_dim=int(mcfg.get("embedding_dim", 32)),
-            model_dim=int(mcfg.get("unified_model_dim", 128)),
-            num_heads=int(mcfg.get("unified_num_heads", 8)),
-            history_layers=int(mcfg.get("unified_history_layers", mcfg.get("unified_layers", 4))),
-            cross_layers=int(mcfg.get("unified_cross_layers", 2)),
-            ffn_mult=int(mcfg.get("unified_ffn_mult", 4)),
-            history_max_len=max_len,
-            dropout=float(mcfg.get("dropout", 0.1)),
-            time_num_buckets=int(mcfg.get("time_num_buckets", 32)),
-            candidate_num_tokens=int(mcfg.get("candidate_num_tokens", 4)),
-        )
-    else:
-        model = DINMultiTaskModel(
-            num_items=vocab.size,
-            dense_dim=len(feature_cols),
-            embedding_dim=mcfg["embedding_dim"],
-            expert_dim=mcfg["expert_dim"],
-            architecture="ple" if mcfg.get("name", "din_ple") == "din_ple" else mcfg["name"],
-            num_shared_experts=mcfg["num_shared_experts"],
-            num_task_experts=mcfg["num_task_experts"],
-            dropout=mcfg["dropout"],
-            ple_levels=mcfg.get("ple_levels", 2),
-            backbone=mcfg.get("backbone", "din"),
-            history_max_len=max_len,
-            rank_mixer_layers=int(mcfg.get("rank_mixer_layers", 2)),
-            rank_mixer_ffn_mult=int(mcfg.get("rank_mixer_ffn_mult", 2)),
-            frontier_interactions=bool(mcfg.get("frontier_interactions", False)),
-            strategy_feature_indices=strategy_feature_indices,
-            strategy_aware_gate=bool(mcfg.get("strategy_aware_gate", False)),
-            explicit_fm_interaction=bool(mcfg.get("explicit_fm_interaction", False)),
-            unified_model_dim=int(mcfg.get("unified_model_dim", 64)),
-            unified_num_heads=int(mcfg.get("unified_num_heads", 4)),
-            unified_layers=int(mcfg.get("unified_layers", 2)),
-            unified_ffn_mult=int(mcfg.get("unified_ffn_mult", 4)),
-        )
-    model, train_info = train_model(
-        model,
-        train_loader,
-        val_loader,
-        epochs=cfg["training"]["epochs"],
-        learning_rate=cfg["training"]["learning_rate"],
-        weight_decay=cfg["training"]["weight_decay"],
-        task_weights=cfg["training"]["task_weights"],
-        patience=cfg["training"]["patience"],
-        validation_truth=val_truth,
-        selection_metric=str(cfg["training"].get("early_stopping_metric", "weighted_recall")),
-        selection_topk=int(cfg["evaluation"]["topk"]),
-    )
-
-    val_pred = predict_model(model, val_loader, return_logits=True)
-    test_pred = predict_model(model, test_loader, return_logits=True)
-    validation_predictions = _prediction_frame(val_ds.frame, val_pred)
-    test_predictions = _prediction_frame(test_ds.frame, test_pred)
-
-    topk = int(cfg["evaluation"]["topk"])
-    metrics.update(multi_objective_metrics(validation_predictions, val_truth, topk, prefix="val_"))
-    metrics.update(multi_objective_metrics(test_predictions, test_truth, topk, prefix="test_"))
-    for split_name in ("val", "test"):
-        rough_key = f"{split_name}_rough_weighted_recall@{topk}"
-        if rough_key in metrics:
-            metrics[f"{split_name}_deep_minus_rough_weighted_recall@{topk}"] = (
-                metrics[f"{split_name}_weighted_recall@{topk}"] - metrics[rough_key]
-            )
-
-    # Backward-compatible top-level aliases point to untouched test metrics.
-    for task in TASKS:
-        metrics[f"recall@{topk}_{task}"] = metrics[f"test_recall@{topk}_{task}"]
-        metrics[f"ndcg@{topk}_{task}"] = metrics[f"test_ndcg@{topk}_{task}"]
-        metrics[f"mrr@{topk}_{task}"] = metrics[f"test_mrr@{topk}_{task}"]
-    metrics[f"weighted_recall@{topk}"] = metrics[f"test_weighted_recall@{topk}"]
-
-    train_info["split_stats"] = split_stats
-    train_info["train_candidate_rows_before_rough"] = train_candidate_rows_before_rough
-    train_info["train_candidate_rows_for_deep"] = train_candidate_rows_for_deep
-    train_info["validation_candidate_rows"] = validation_candidate_rows
-    train_info["test_candidate_rows"] = test_candidate_rows
-    train_info["candidate_count_per_session"] = {}
-    for split_name, dataset in [("train", train_ds), ("validation", val_ds), ("test", test_ds)]:
-        counts = dataset.frame.groupby("session", sort=False).size()
-        train_info["candidate_count_per_session"][split_name] = {
-            "sessions": int(len(counts)),
-            "mean": float(counts.mean()) if len(counts) else 0.0,
-            "max": int(counts.max()) if len(counts) else 0,
+    metrics: dict[str, Any] = {
+        "split": {
+            wname: {
+                "asset_events": w.assets.height,
+                "asset_sessions": int(w.assets["session"].n_unique()),
+                "queries": {k: q.n_sessions for k, q in w.query_sets.items()},
+            }
+            for wname, w in windows.items()
         }
+    }
 
-    return PipelineArtifacts(
+    # ------------------------------------------------------------------
+    # Stage 1 & 2 (train window): recall -> cheap feats -> 2-fold OOF pre-rank -> rich feats
+    # ------------------------------------------------------------------
+    train_w = windows["train"]
+    train_qs = train_w.query_sets["train"]
+
+    train_recall = cache.get("train_recall")
+    train_rich = cache.get("train_rich")
+    if train_recall is None or train_rich is None:
+        with timer("train window: fit retrieval & item stats"):
+            tr_assets = RetrievalAssets.fit(train_w.assets, cfg, seed=seed + 10)
+            tr_stats = ItemStats.fit(train_w.assets, train_w.asset_end_ts)
+
+        if train_recall is None:
+            with timer("train window: multi-channel recall + cheap features"):
+                cands = tr_assets.recall(train_qs.history, cfg)
+                train_recall = build_prerank_features(cands, train_qs.history, tr_stats)
+                train_recall = attach_labels(train_recall, train_qs.labels)
+                cache.put("train_recall", train_recall)
+
+        prerank_cols = feature_columns(train_recall, include_prerank_scores=False)
+
+        if train_rich is None:
+            if pre_enabled:
+                with timer("train window: 2-fold OOF COLD pre-rank selection"):
+                    train_pre = oof_prerank_select(train_recall, prerank_cols, pre_cfg, seed=seed)
+            else:
+                train_pre = train_recall
+            with timer("train window: build rich ranker features"):
+                train_rich = build_ranker_features(train_pre, train_qs.history, tr_assets, tr_stats, recent_n=recent_n)
+                cache.put("train_rich", train_rich)
+            del train_pre
+
+        # Free train window assets before touching eval window.
+        del tr_assets, tr_stats
+        gc.collect()
+    else:
+        prerank_cols = feature_columns(train_recall, include_prerank_scores=False)
+
+    # ------------------------------------------------------------------
+    # Stage 1 & 2 (eval window): recall -> fit final pre-ranker on train (val ES) -> select -> rich feats
+    # ------------------------------------------------------------------
+    eval_w = windows["eval"]
+    eval_recall: dict[str, pl.DataFrame] = {}
+    eval_rich: dict[str, pl.DataFrame] = {}
+    missing_eval_recall = [k for k in eval_w.query_sets if not cache.exists(f"eval_recall_{k}")]
+    missing_eval_rich = [k for k in eval_w.query_sets if not cache.exists(f"eval_rich_{k}")]
+
+    ev_assets: RetrievalAssets | None = None
+    ev_stats: ItemStats | None = None
+    if missing_eval_recall or missing_eval_rich:
+        with timer("eval window: fit retrieval & item stats"):
+            ev_assets = RetrievalAssets.fit(eval_w.assets, cfg, seed=seed + 20)
+            ev_stats = ItemStats.fit(eval_w.assets, eval_w.asset_end_ts)
+
+    for qname, qs in eval_w.query_sets.items():
+        cached = cache.get(f"eval_recall_{qname}")
+        if cached is None:
+            assert ev_assets is not None and ev_stats is not None
+            with timer(f"eval[{qname}]: multi-channel recall + cheap features"):
+                cands = ev_assets.recall(qs.history, cfg)
+                cached = build_prerank_features(cands, qs.history, ev_stats)
+                cached = attach_labels(cached, qs.labels)
+                cache.put(f"eval_recall_{qname}", cached)
+        eval_recall[qname] = cached
+        metrics.update(candidate_coverage(cached, qs.labels, k=eval_k, prefix=f"{qname}_recall_"))
+        metrics[f"{qname}_recall_mean_candidates"] = float(cached.height / max(qs.n_sessions, 1))
+
+    # Fit single production pre-ranker on full train_recall with val early stopping.
+    preranker: COLDPreRanker | None = None
+    if pre_enabled:
+        with timer("fit COLD pre-ranker (val early stopping)"):
+            preranker = COLDPreRanker(prerank_cols, pre_cfg, seed=seed + 30).fit(
+                train_recall,
+                val_frame=eval_recall["val"],
+                val_labels=eval_w.query_sets["val"].labels,
+            )
+
+    eval_pre: dict[str, pl.DataFrame] = {}
+    for qname, qs in eval_w.query_sets.items():
+        if pre_enabled and preranker is not None:
+            scored = preranker.score(eval_recall[qname])
+            metrics.update(_eval_stage_metrics(scored, qs, "prerank", eval_k, f"{qname}_prerank_"))
+            selected = select_prerank_candidates(scored, pre_topk)
+        else:
+            selected = eval_recall[qname]
+        eval_pre[qname] = selected
+        metrics.update(candidate_coverage(selected, qs.labels, k=eval_k, prefix=f"{qname}_prerank_"))
+        metrics[f"{qname}_prerank_mean_candidates"] = float(selected.height / max(qs.n_sessions, 1))
+
+    for qname, qs in eval_w.query_sets.items():
+        cached = cache.get(f"eval_rich_{qname}")
+        if cached is None:
+            assert ev_assets is not None and ev_stats is not None
+            with timer(f"eval[{qname}]: build rich ranker features"):
+                cached = build_ranker_features(eval_pre[qname], qs.history, ev_assets, ev_stats, recent_n=recent_n)
+                cache.put(f"eval_rich_{qname}", cached)
+        eval_rich[qname] = cached
+
+    del ev_assets, ev_stats, eval_pre
+    distill_cfg = pre_cfg.get("distill", {})
+    if not (pre_enabled and distill_cfg.get("enabled", False)):
+        del train_recall
+    gc.collect()
+
+    # ------------------------------------------------------------------
+    # Stage 3: Precision Ranking (LightGBM LambdaRank + HSTU Request Ranker + Blend)
+    # ------------------------------------------------------------------
+    pass_pre = bool(pre_cfg.get("pass_scores_to_ranker", False))
+    ranker_cols = feature_columns(train_rich, include_prerank_scores=pass_pre)
+    metrics["num_prerank_features"] = len(prerank_cols)
+    metrics["num_ranker_features"] = len(ranker_cols)
+    LOGGER.info("features: prerank=%d, ranker=%d (include_prerank_scores=%s)", len(prerank_cols), len(ranker_cols), pass_pre)
+
+    rcfg = cfg["ranking"]
+    lgbm_enabled = bool(rcfg.get("lgbm", {}).get("enabled", True))
+    hstu_enabled = bool(rcfg.get("hstu", {}).get("enabled", True))
+    if not (lgbm_enabled or hstu_enabled):
+        raise ValueError("At least one precision ranker (lgbm or hstu) must be enabled")
+
+    feature_importance: dict[str, list[tuple[str, float]]] = {}
+    lgbm_ranker: LightGBMPrecisionRanker | None = None
+    if lgbm_enabled:
+        with timer("precision ranker A: LightGBM LambdaRank"):
+            lgbm_ranker = LightGBMPrecisionRanker(ranker_cols, rcfg["lgbm"], seed=seed + 40).fit(
+                train_rich, val_frame=eval_rich["val"]
+            )
+            feature_importance = lgbm_ranker.feature_importance
+            for qname, qs in eval_w.query_sets.items():
+                eval_rich[qname] = lgbm_ranker.score(eval_rich[qname])
+                metrics.update(_eval_stage_metrics(eval_rich[qname], qs, "lgbm", eval_k, f"{qname}_lgbm_"))
+
+    hstu_ranker: HSTUPrecisionRanker | None = None
+    if hstu_enabled:
+        with timer("precision ranker B: HSTU Request-Level Deep Ranker"):
+            hstu_ranker = HSTUPrecisionRanker(ranker_cols, rcfg["hstu"], seed=seed + 50).fit(
+                train_rich,
+                train_qs.history,
+                val_frame=eval_rich["val"],
+                val_history=eval_w.query_sets["val"].history,
+                val_labels=eval_w.query_sets["val"].labels,
+            )
+            for qname, qs in eval_w.query_sets.items():
+                eval_rich[qname] = hstu_ranker.score(eval_rich[qname], qs.history)
+                metrics.update(_eval_stage_metrics(eval_rich[qname], qs, "hstu", eval_k, f"{qname}_hstu_"))
+
+    blend_weights: dict[str, float] = {}
+    final_prefix = "lgbm" if lgbm_enabled else "hstu"
+    if lgbm_enabled and hstu_enabled:
+        blend_mode = str(rcfg.get("blend_mode", "zscore"))
+        with timer("fit per-task blend weights on val"):
+            blend_weights = fit_blend_weights(
+                eval_rich["val"],
+                eval_w.query_sets["val"].labels,
+                col_a_prefix="lgbm",
+                col_b_prefix="hstu",
+                mode=blend_mode,
+                k=eval_k,
+            )
+            for qname, qs in eval_w.query_sets.items():
+                eval_rich[qname] = apply_blend(eval_rich[qname], blend_weights, "lgbm", "hstu", mode=blend_mode)
+                metrics.update(_eval_stage_metrics(eval_rich[qname], qs, "blend", eval_k, f"{qname}_blend_"))
+        final_prefix = "blend"
+
+    # Compute explicit cascade lift: precision ranker vs pre-ranker at top-20.
+    for qname in eval_w.query_sets:
+        final_key = f"{qname}_{final_prefix}_weighted_recall@{eval_k}"
+        pre_key = f"{qname}_prerank_weighted_recall@{eval_k}"
+        metrics[f"{qname}_final_weighted_recall@{eval_k}"] = metrics[final_key]
+        if pre_key in metrics:
+            metrics[f"{qname}_final_minus_prerank_weighted_recall@{eval_k}"] = metrics[final_key] - metrics[pre_key]
+
+    # Optional RankFlow-style pre-ranker post-distillation from precision ranker.
+    if pre_enabled and preranker is not None and distill_cfg.get("enabled", False):
+        with timer("RankFlow pre-ranker distillation from precision ranker"):
+            # Use 2-fold OOF LightGBM teacher scores to avoid distilling memorised in-sample GBDT margins.
+            teacher_train = train_rich
+            if lgbm_ranker is not None:
+                teacher_train = _oof_lgbm_teacher(teacher_train, ranker_cols, rcfg["lgbm"], seed=seed + 60)
+            if hstu_ranker is not None:
+                teacher_train = hstu_ranker.score(teacher_train, train_qs.history)
+            if lgbm_ranker is not None and hstu_ranker is not None:
+                teacher_train = apply_blend(
+                    teacher_train, blend_weights, "lgbm", "hstu", mode=str(rcfg.get("blend_mode", "zscore"))
+                )
+            preranker.distill(
+                train_recall,
+                teacher_train,
+                {t: f"{final_prefix}_{t}" for t in TASKS},
+                val_frame=eval_recall["val"],
+                val_labels=eval_w.query_sets["val"].labels,
+                alpha=float(distill_cfg.get("alpha", 0.5)),
+                teacher_temperature=float(distill_cfg.get("teacher_temperature", 0.5)),
+                student_temperature=float(distill_cfg.get("student_temperature", 1.0)),
+                epochs=int(distill_cfg.get("epochs", 3)),
+            )
+            for qname, qs in eval_w.query_sets.items():
+                scored = preranker.score(eval_recall[qname])
+                metrics.update(_eval_stage_metrics(scored, qs, "prerank", eval_k, f"{qname}_prerank_distilled_"))
+                sel = select_prerank_candidates(scored, pre_topk)
+                metrics.update(candidate_coverage(sel, qs.labels, k=eval_k, prefix=f"{qname}_prerank_distilled_"))
+
+    # Export clean test predictions and reports.
+    pred_cols = ["session", "aid"] + [
+        c
+        for c in eval_rich["test"].columns
+        if c.startswith(("y_", "prerank_", "lgbm_", "hstu_", "blend_"))
+    ]
+    test_preds = eval_rich["test"].select(pred_cols)
+    test_preds.write_parquet(out_dir / "test_predictions.parquet")
+    save_json(metrics, out_dir / "metrics.json")
+    save_json({"blend_weights": blend_weights, "feature_importance": feature_importance}, out_dir / "model_info.json")
+    _log_funnel_summary(metrics, eval_w.query_sets.keys(), final_prefix, eval_k)
+
+    return CascadeResult(
         metrics=metrics,
-        train_info=train_info,
-        candidates=candidate_artifact,
-        predictions=test_predictions,
-        validation_predictions=validation_predictions,
-        feature_columns=feature_cols,
-        model=model,
-        vocab=vocab,
-        scaler=scaler,
-        split_stats=split_stats,
+        blend_weights=blend_weights,
+        feature_importance=feature_importance,
+        test_predictions=test_preds,
     )
+
+
+def _log_funnel_summary(metrics: dict[str, Any], qnames: Any, final_prefix: str, k: int) -> None:
+    LOGGER.info("==================== CASCADE FUNNEL SUMMARY ====================")
+    for q in qnames:
+        rc = metrics.get(f"{q}_recall_weighted_coverage@{k}", 0.0)
+        rn = metrics.get(f"{q}_recall_mean_candidates", 0.0)
+        pc = metrics.get(f"{q}_prerank_weighted_coverage@{k}", 0.0)
+        pr = metrics.get(f"{q}_prerank_weighted_recall@{k}", 0.0)
+        pn = metrics.get(f"{q}_prerank_mean_candidates", 0.0)
+        lg = metrics.get(f"{q}_lgbm_weighted_recall@{k}")
+        hs = metrics.get(f"{q}_hstu_weighted_recall@{k}")
+        fn = metrics.get(f"{q}_{final_prefix}_weighted_recall@{k}", 0.0)
+        parts = [
+            f"[{q}] recall_cov@{k}={rc:.4f} ({rn:.0f} cands)",
+            f"prerank_cov@{k}={pc:.4f} ({pn:.0f} cands)",
+            f"prerank@{k}={pr:.4f}",
+        ]
+        if lg is not None:
+            parts.append(f"lgbm@{k}={lg:.4f}")
+        if hs is not None:
+            parts.append(f"hstu@{k}={hs:.4f}")
+        parts.append(f"FINAL({final_prefix})@{k}={fn:.4f}")
+        LOGGER.info(" | ".join(parts))
+    LOGGER.info("================================================================")
