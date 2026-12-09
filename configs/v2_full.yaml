@@ -81,6 +81,7 @@ pre_rank:
   task_weights: [0.2, 0.35, 0.45]
   distill:
     enabled: true
+    holdout_fraction: 0.10
     alpha: 0.4
     teacher_temperature: 0.5
     student_temperature: 1.0

@@ -2,7 +2,7 @@
 
 基于 **OTTO Multi-Objective Recommender System** 的现代工业级三阶段级联推荐系统，预测会话（Session）后续的 `clicks`（0.1）、`carts`（0.3）、`orders`（0.6）Top-20 商品列表。
 
-v2 对 v1（已归档至 [legacy/](file:///C:/Users/86135/.gemini/antigravity/scratch/otto-multitask-ranking/legacy)）进行了彻底重构，修复了原粗排"级联倒挂"与 OOF 特征漂移问题，借鉴《深度推荐算法实践（小麦书 / fun-rec）》与近年工业界实践（COLD、gSASRec/logQ、HSTU、PRM/GenRank、RankFlow），并以 **Polars** 重写数据处理与特征工程，支持单卡 RTX 4090/3090（24G VRAM / 60–120G RAM）运行全量 OTTO 召回统计。
+v2 对 v1（已归档至 [legacy/](legacy/)）进行了彻底重构，修复了原粗排"级联倒挂"与 OOF 特征漂移问题，借鉴《深度推荐算法实践（小麦书 / fun-rec）》与近年工业界实践（COLD、gSASRec/logQ、HSTU、PRM/GenRank、RankFlow），并以 **Polars** 重写数据处理与特征工程，支持单卡 RTX 4090/3090（24G VRAM / 60–120G RAM）运行全量 OTTO 召回统计。
 
 ---
 
@@ -26,9 +26,9 @@ v2 对 v1（已归档至 [legacy/](file:///C:/Users/86135/.gemini/antigravity/sc
   │     ├─ 仅用 41 维轻量基础特征 (召回通道信号 + 轻量会话/历史交互 + 固定 7 天商品统计)
   │     ├─ 模型: SE-Block 特征门控 + 轻量共享 MLP + 三任务头 (~1/100 HSTU 非嵌入参数量)
   │     ├─ 目标: 全空间 Listwise Softmax CE (temperature=1.5), 分任务配额 {clicks:60, carts:50, orders:40}
-  │     ├─ 2 折 Session-Hash 交叉拟合筛选精排训练集 (消除 in-sample 选择偏差)
+  │     ├─ 2 折 Session-Hash 交叉拟合筛选精排训练集 (折内 10% 早停, 消除 in-sample 选择偏差)
   │     ├─ 粗排分数默认不喂给精排 (避免"抄分数"与分布偏移)
-  │     └─ 可选 RankFlow 全空间后蒸馏 (2折 OOF 老师 + left join 保留全空间监督 + 精确 KL)
+  │     └─ 可选 RankFlow 全空间后蒸馏 (第 3 周留 10% 独立盲测蒸馏集, 精排对全召回池零重训打软标签 + 精确 KL)
   │
   └─▶ [阶段 3: 双路精排 + 分任务融合 (Top-20)]
         ├─ 富特征 (72 维, Polars): 全候选 4 矩阵交叉相似度 + 全候选 SASRec 余弦

@@ -380,6 +380,7 @@ def _pack_request_data(
     vocab: _Vocab,
     max_history_len: int,
     with_labels: bool = True,
+    keep_frame: bool = True,
 ) -> dict[str, Any]:
     ordered = vocab.map_df(frame.sort(["session", "aid"]), "aid", "_cand_idx")
     sessions = ordered["session"].to_numpy()
@@ -428,7 +429,6 @@ def _pack_request_data(
         h_ts[idx, :L] = [int(t) - t0 for t in tss]
 
     out: dict[str, Any] = {
-        "frame": ordered.drop("_cand_idx"),
         "cand_idx": ordered["_cand_idx"].to_numpy().astype(np.int64, copy=False),
         "dense": ordered.select(feature_cols).to_numpy().astype(np.float32, copy=False),
         "starts": starts,
@@ -437,8 +437,11 @@ def _pack_request_data(
         "h_types": h_types,
         "h_ts": h_ts,
     }
+    if keep_frame:
+        out["frame"] = ordered.drop("_cand_idx")
     if with_labels and all(f"y_{t}" in ordered.columns for t in TASKS):
         out["y"] = ordered.select([f"y_{t}" for t in TASKS]).to_numpy().astype(np.float32, copy=False)
+    del ordered
     return out
 
 
@@ -506,7 +509,9 @@ class HSTUPrecisionRanker:
 
         max_len = int(cfg.get("history_max_len", 50))
         self.vocab = _Vocab.fit(train_history, train_frame, min_count=int(cfg.get("min_item_count", 2)))
-        packed_tr = _pack_request_data(train_frame, train_history, self.feature_cols, self.vocab, max_len, with_labels=True)
+        packed_tr = _pack_request_data(
+            train_frame, train_history, self.feature_cols, self.vocab, max_len, with_labels=True, keep_frame=False
+        )
         self.mean, self.std = _fit_standardizer(packed_tr["dense"])
         packed_va = (
             _pack_request_data(val_frame, val_history, self.feature_cols, self.vocab, max_len, with_labels=False)

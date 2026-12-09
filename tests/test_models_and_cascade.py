@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+import polars as pl
 import torch
 
 from src.config import load_config
+from src.data.split import QuerySet
 from src.data.synthetic import generate_synthetic_events
-from src.pipeline import run_cascade
-from src.prerank.cold import COLDPreRankNet, listwise_multitask_loss
+from src.pipeline import _split_train_and_distill, run_cascade
+from src.prerank.cold import COLDPreRankNet, COLDPreRanker, listwise_multitask_loss
 from src.ranking.hstu_ranker import HSTURequestRankerNet
 
 
@@ -124,6 +127,7 @@ def test_cold_prerank_loss_handles_all_zero_task_sessions() -> None:
 
 def test_end_to_end_cascade_smoke(tmp_path: Path) -> None:
     cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "v2_smoke.yaml")
+    cfg["cache_stages"] = True  # Exercise full Parquet cache unload + reload path for 60GB RAM safety
     cfg["data"]["synthetic"]["n_sessions"] = 700
     cfg["data"]["synthetic"]["n_items"] = 180
     cfg["retrieval"]["sasrec"]["epochs"] = 1
@@ -136,14 +140,90 @@ def test_end_to_end_cascade_smoke(tmp_path: Path) -> None:
     res = run_cascade(events, cfg, tmp_path / "out")
     m = res.metrics
 
+    # Verify 90% main train + 10-15% blind distill holdout split worked.
+    assert m["split"]["train"]["main_train_sessions"] > 0
+    assert m["split"]["train"]["blind_distill_sessions"] > 0
     # Funnel upper-bound invariants on untouched test split.
     assert m["test_recall_weighted_coverage@20"] >= m["test_prerank_weighted_coverage@20"] - 1e-9
     assert m["test_prerank_weighted_coverage@20"] >= m["test_final_weighted_recall@20"] - 1e-9
     assert m["test_final_weighted_recall@20"] > 0.0
     # Both random (Kaggle) and fraction (legacy v1) protocols reported.
     assert "test_fraction_final_weighted_recall@20" in m
-    # RankFlow distillation metrics recorded.
+    # RankFlow blind full-space distillation metrics recorded.
     assert "test_prerank_distilled_weighted_recall@20" in m
     # Artifacts saved.
     assert (tmp_path / "out" / "metrics.json").exists()
     assert (tmp_path / "out" / "test_predictions.parquet").exists()
+    # Second run on same output dir must cleanly hit Parquet cache and succeed.
+    res2 = run_cascade(events, cfg, tmp_path / "out")
+    assert abs(res2.metrics["test_final_weighted_recall@20"] - m["test_final_weighted_recall@20"]) < 1e-6
+
+
+def test_blind_distill_split_disjoint_and_chunked_prerank_score() -> None:
+    sids = np.arange(1, 201, dtype=np.int32)
+    hist = pl.DataFrame({"session": sids, "aid": sids, "ts": np.arange(200, dtype=np.int64), "type": np.zeros(200, dtype=np.int8)})
+    labels = pl.DataFrame(
+        {
+            "session": sids,
+            "aid": sids + 1000,
+            "y_clicks": np.ones(200, dtype=np.int8),
+            "y_carts": np.zeros(200, dtype=np.int8),
+            "y_orders": np.zeros(200, dtype=np.int8),
+        }
+    )
+    qs = QuerySet("train", hist, labels, "random")
+    main_qs, dist_qs = _split_train_and_distill(qs, 0.15, seed=2026)
+    assert dist_qs is not None
+    main_set = set(main_qs.history["session"].to_list())
+    dist_set = set(dist_qs.history["session"].to_list())
+    assert main_set.isdisjoint(dist_set)
+    assert main_set | dist_set == set(sids.tolist())
+    assert set(main_qs.labels["session"].to_list()).isdisjoint(set(dist_qs.labels["session"].to_list()))
+
+    same_qs, none_qs = _split_train_and_distill(qs, 0.0, seed=2026)
+    assert none_qs is None and same_qs.n_sessions == 200
+
+    # Verify chunked COLDPreRanker.score matches full-array scoring and handles empty frames.
+    rng = np.random.default_rng(7)
+    n_rows = 30
+    frame = pl.DataFrame(
+        {
+            "session": np.repeat(np.arange(1, 7, dtype=np.int32), 5),
+            "aid": np.arange(n_rows, dtype=np.int32),
+            "f0": rng.standard_normal(n_rows).astype(np.float32),
+            "f1": rng.standard_normal(n_rows).astype(np.float32),
+            "y_clicks": (np.arange(n_rows) % 5 == 0).astype(np.int8),
+            "y_carts": (np.arange(n_rows) % 5 == 1).astype(np.int8),
+            "y_orders": (np.arange(n_rows) % 5 == 2).astype(np.int8),
+        }
+    )
+    pr = COLDPreRanker(["f0", "f1"], {"epochs": 2, "batch_size": 4, "hidden_dims": [8], "use_cuda": False}, seed=7).fit(frame)
+    scored = pr.score(frame)
+    x_full = (frame.select(["f0", "f1"]).to_numpy().astype(np.float32) - pr.mean) / pr.std
+    with torch.no_grad():
+        ref = pr.model(torch.from_numpy(x_full)).numpy()
+    for i, t in enumerate(("clicks", "carts", "orders")):
+        assert np.allclose(scored[f"prerank_{t}"].to_numpy(), ref[:, i], atol=1e-6)
+
+    empty_scored = pr.score(frame.head(0))
+    assert empty_scored.height == 0
+    assert all(f"prerank_{t}" in empty_scored.columns for t in ("clicks", "carts", "orders"))
+
+
+def test_pass_prerank_scores_with_blind_distill_enabled(tmp_path: Path) -> None:
+    cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "v2_smoke.yaml")
+    cfg["cache_stages"] = False
+    cfg["pre_rank"]["pass_scores_to_ranker"] = True
+    cfg["pre_rank"]["distill"]["enabled"] = True
+    cfg["data"]["synthetic"]["n_sessions"] = 450
+    cfg["data"]["synthetic"]["n_items"] = 120
+    cfg["retrieval"]["sasrec"]["enabled"] = False
+    cfg["pre_rank"]["epochs"] = 1
+    cfg["pre_rank"]["distill"]["epochs"] = 1
+    cfg["ranking"]["lgbm"]["n_estimators"] = 10
+    cfg["ranking"]["hstu"]["epochs"] = 1
+
+    events = generate_synthetic_events(**cfg["data"]["synthetic"], seed=cfg["seed"])
+    res = run_cascade(events, cfg, tmp_path / "out_pass")
+    assert "test_prerank_distilled_weighted_recall@20" in res.metrics
+    assert res.metrics["num_ranker_features"] == res.metrics["num_prerank_features"] + 34

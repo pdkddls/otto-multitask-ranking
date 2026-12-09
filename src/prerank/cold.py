@@ -91,26 +91,32 @@ def _fit_standardizer(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return mean, std
 
 
-def _group_sessions(frame: pl.DataFrame, feature_cols: list[str], with_labels: bool = True) -> dict[str, Any]:
-    """Pack a sorted candidate table into flat arrays + session slice boundaries."""
+def _group_sessions(
+    frame: pl.DataFrame,
+    feature_cols: list[str],
+    with_labels: bool = True,
+    extra_cols: list[str] | None = None,
+) -> dict[str, Any]:
+    """Pack a sorted candidate table into compact arrays + session slice boundaries.
+
+    Does NOT retain the sorted Polars DataFrame in the returned dict, cutting peak RAM
+    nearly in half on full OTTO (50M+ rows).
+    """
     ordered = frame.sort(["session", "aid"])
     sessions = ordered["session"].to_numpy()
-    aids = ordered["aid"].to_numpy()
     x = ordered.select(feature_cols).to_numpy().astype(np.float32, copy=False)
-    # Find start index of each session group.
     change = np.flatnonzero(np.concatenate([[True], sessions[1:] != sessions[:-1], [True]]))
-    starts = change[:-1]
-    ends = change[1:]
     out: dict[str, Any] = {
-        "frame": ordered,
-        "sessions": sessions,
-        "aids": aids,
         "x": x,
-        "starts": starts,
-        "ends": ends,
+        "starts": change[:-1],
+        "ends": change[1:],
     }
     if with_labels and all(f"y_{t}" in ordered.columns for t in TASKS):
         out["y"] = ordered.select([f"y_{t}" for t in TASKS]).to_numpy().astype(np.float32, copy=False)
+    if extra_cols:
+        for col in extra_cols:
+            out[col] = ordered[col].to_numpy()
+    del ordered
     return out
 
 
@@ -301,9 +307,15 @@ class COLDPreRanker:
         )
         if joined.height == 0:
             return self
-        packed = _group_sessions(joined, self.feature_cols, with_labels=True)
-        t_scores = packed["frame"].select([f"_t_{t}" for t in TASKS]).to_numpy().astype(np.float32)
-        t_valid = packed["frame"]["_t_valid"].to_numpy().astype(np.bool_)
+        packed = _group_sessions(
+            joined,
+            self.feature_cols,
+            with_labels=True,
+            extra_cols=[*(f"_t_{t}" for t in TASKS), "_t_valid"],
+        )
+        t_scores = np.column_stack([packed.pop(f"_t_{t}") for t in TASKS]).astype(np.float32, copy=False)
+        t_valid = packed.pop("_t_valid").astype(np.bool_, copy=False)
+        del joined
         rng = np.random.default_rng(self.seed + 77)
         opt = torch.optim.AdamW(self.model.parameters(), lr=float(self.cfg.get("learning_rate", 2e-3)) * 0.25)
         batch_size = int(self.cfg.get("batch_size", 256))
@@ -366,14 +378,18 @@ class COLDPreRanker:
         if self.model is None or self.mean is None or self.std is None:
             raise RuntimeError("Pre-ranker is not fitted")
         self.model.eval()
-        x = frame.select(self.feature_cols).to_numpy().astype(np.float32, copy=False)
-        x = (x - self.mean) / self.std
-        out = np.empty((len(x), len(TASKS)), dtype=np.float32)
+        n = frame.height
+        out = np.empty((n, len(TASKS)), dtype=np.float32)
         chunk = 65_536
-        for i0 in range(0, len(x), chunk):
-            i1 = min(i0 + chunk, len(x))
-            logits = self.model(torch.from_numpy(x[i0:i1]).to(self.device))
-            out[i0:i1] = logits.cpu().numpy()
+        # Slice and standardise per chunk so we never materialise a duplicate full-table float32 array.
+        feat_frame = frame.select(self.feature_cols)
+        for i0 in range(0, n, chunk):
+            length = min(chunk, n - i0)
+            xb = feat_frame.slice(i0, length).to_numpy().astype(np.float32, copy=True)
+            xb -= self.mean
+            xb /= self.std
+            logits = self.model(torch.from_numpy(xb).to(self.device))
+            out[i0 : i0 + length] = logits.cpu().numpy()
         return frame.with_columns(
             [pl.Series(f"prerank_{t}", out[:, i], dtype=pl.Float32) for i, t in enumerate(TASKS)]
         )
@@ -410,7 +426,11 @@ def oof_prerank_select(
     cfg: dict[str, Any],
     seed: int = 2026,
 ) -> pl.DataFrame:
-    """2-fold cross-fitted pre-ranking on train sessions to prevent in-sample selection bias."""
+    """2-fold cross-fitted pre-ranking on train sessions to prevent in-sample selection bias.
+
+    Each fold reserves an internal 10% session split for early stopping so OOF pre-rankers
+    converge identically to the production pre-ranker without touching Week 4 validation.
+    """
     topk = cfg.get("topk_per_task", 60)
     is_fold0 = session_hash_fraction("session", seed + 101) < 0.5
     f0 = train_frame.filter(is_fold0)
@@ -423,6 +443,22 @@ def oof_prerank_select(
     parts: list[pl.DataFrame] = []
     for fold_idx, (fit_df, score_df) in enumerate(((f0, f1), (f1, f0))):
         LOGGER.info("prerank OOF fold %d/2: fit=%d rows -> score=%d rows", fold_idx + 1, fit_df.height, score_df.height)
-        pr = COLDPreRanker(feature_cols, cfg, seed=seed + fold_idx + 1).fit(fit_df)
+        is_inner_val = session_hash_fraction("session", seed + 400 + fold_idx) < 0.10
+        inner_val = fit_df.filter(is_inner_val)
+        inner_tr = fit_df.filter(~is_inner_val)
+        has_val_pos = (
+            inner_tr.height > 0
+            and inner_val.height > 0
+            and sum(int(inner_val[f"y_{t}"].sum()) for t in TASKS) > 0
+        )
+        if has_val_pos:
+            inner_labels = inner_val.select("session", "aid", *(f"y_{t}" for t in TASKS)).filter(
+                (pl.col("y_clicks") == 1) | (pl.col("y_carts") == 1) | (pl.col("y_orders") == 1)
+            )
+            pr = COLDPreRanker(feature_cols, cfg, seed=seed + fold_idx + 1).fit(
+                inner_tr, val_frame=inner_val, val_labels=inner_labels
+            )
+        else:
+            pr = COLDPreRanker(feature_cols, cfg, seed=seed + fold_idx + 1).fit(fit_df)
         parts.append(select_prerank_candidates(pr.score(score_df), topk))
     return pl.concat(parts).sort(["session", "aid"])
