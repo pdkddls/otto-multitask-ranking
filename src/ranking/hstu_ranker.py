@@ -11,7 +11,9 @@ in parallel") with modern architectural components discussed in fun-rec:
 3. List-aware candidate self-attention (PRM / GenRank multi-candidate awareness):
    - Candidates within the same session attend to each other before scoring, allowing
      the model to compare candidates jointly in a listwise context.
-4. Full-space per-session listwise multi-positive softmax loss (no negative downsampling),
+4. PLE/CGC gated multi-expert layer + one-way detached carts -> orders funnel residual
+   to mitigate clicks-vs-orders negative transfer while leveraging cart intent.
+5. Full-space per-session listwise multi-positive softmax loss (no negative downsampling),
    directly aligned with OTTO's Recall@20 objective.
 """
 from __future__ import annotations

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "otto-multitask-ranking"
 version = "2.0.0"
-description = "OTTO multi-objective cascade recommender: multi-channel recall (3x covis, transition, Swing, SASRec+logQ), COLD listwise pre-ranking, and LightGBM + HSTU request-level ranking"
+description = "OTTO multi-objective cascade recommender: 6-channel recall (history, 3x covis, transition, SASRec+logQ), COLD listwise pre-ranking, and LightGBM + HSTU-CGC ranking"
 requires-python = ">=3.10"
 
 [tool.pytest.ini_options]

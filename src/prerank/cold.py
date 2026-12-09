@@ -2,7 +2,7 @@
 
 Design principles (COLD, Alibaba 2020; Rethinking Pre-ranking, Kuaishou 2023; RankFlow 2022):
 1. Lightweight architecture: SE-Block feature gate -> small shared MLP -> 3 task heads.
-   ~1/20th the compute of the precision ranker; takes ONLY cheap features.
+   ~1/100th the non-embedding parameters of HSTU-CGC; takes ONLY cheap features.
 2. Full-space listwise training: no negative downsampling! Every session's full recall
    pool is scored together, optimised with multi-positive listwise cross-entropy per task,
    aligning with the pre-ranker's true objective (set selection / Recall@K_pre).

@@ -13,25 +13,25 @@ v2 对 v1（已归档至 [legacy/](file:///C:/Users/86135/.gemini/antigravity/sc
   │
   ▼  Kaggle 式双时间窗切分 (W-train: 前2周→第3周; W-eval: 前3周→第4周 val/test)
   │
-  ├─▶ [阶段 1: 多路召回 (~200-300 候选/会话)]
-  │     ├─ History (类型加权 × 对数时间衰减)
-  │     ├─ 3× Co-visitation (clicks / carts_orders / buy2buy, Polars 分区)
-  │     ├─ Transition (click→cart / click→order / cart→order 有向条件转移, 保留并向量化)
-  │     ├─ Swing (替代 ItemCF, 抑制热门噪声, 小麦书 1.1.2)
-  │     ├─ SASRec 双塔向量召回 (因果 Transformer + 混合负采样 + logQ 纠偏, 小麦书 YouTubeDNN/gSASRec)
-  │     └─ Popularity (近 7 天分行为热度兜底)
-  │     → 按通道配额 Union + 通道加权 RRF 截断 (上限 300), 保留各通道 score / rrank / hit
+  ├─▶ [阶段 1: 6 路正交召回 (~150-300 候选/会话)]
+  │     ├─ ① History (类型加权 × 对数时间衰减)
+  │     ├─ ② Covis-Clicks (24h 时间加权共现)
+  │     ├─ ③ Covis-CartsOrders (24h 目标行为加权共现)
+  │     ├─ ④ Covis-Buy2Buy (14d 加购/下单跨购共现)
+  │     ├─ ⑤ Transition (click→cart / click→order / cart→order 平滑收缩有向转移)
+  │     └─ ⑥ SASRec 双塔向量召回 (因果 Transformer + 混合负采样 + logQ 纠偏)
+  │     → 通道加权 RRF Union (上限 300), 保留各路 score/rrank/hit; 仅对冷启动稀疏会话(<20)热门兜底
   │
   ├─▶ [阶段 2: COLD-style 轻量粗排 (~60-120 候选/会话)]
-  │     ├─ 仅用便宜特征 (召回通道特征 + 轻量会话/历史交互 + 近 7 天商品统计)
-  │     ├─ 模型: SE-Block 特征门控 + 轻量共享 MLP + 三任务头 (~1/20 精排算力)
+  │     ├─ 仅用 41 维轻量基础特征 (召回通道信号 + 轻量会话/历史交互 + 固定 7 天商品统计)
+  │     ├─ 模型: SE-Block 特征门控 + 轻量共享 MLP + 三任务头 (~1/100 HSTU 非嵌入参数量)
   │     ├─ 目标: 全空间 Listwise Softmax CE (temperature=1.5), 分任务配额 {clicks:60, carts:50, orders:40}
   │     ├─ 2 折 Session-Hash 交叉拟合筛选精排训练集 (消除 in-sample 选择偏差)
   │     ├─ 粗排分数默认不喂给精排 (避免"抄分数"与分布偏移)
   │     └─ 可选 RankFlow 全空间后蒸馏 (2折 OOF 老师 + left join 保留全空间监督 + 精确 KL)
   │
   └─▶ [阶段 3: 双路精排 + 分任务融合 (Top-20)]
-        ├─ 富特征 (81 维, Polars): 全候选 5 矩阵交叉相似度 + 全候选 SASRec 余弦
+        ├─ 富特征 (72 维, Polars): 全候选 4 矩阵交叉相似度 + 全候选 SASRec 余弦
         │                         + 商品 1d/7d 趋势 + 会话内相对排名
         ├─ 精排 A: LightGBM LambdaRank (按任务剔除全 0 会话 + val NDCG@20 早停)
         ├─ 精排 B: HSTU-style 请求级深度排序器 (共享 HSTU 历史编码 + 候选 Cross-Attn
@@ -49,7 +49,7 @@ v2 对 v1（已归档至 [legacy/](file:///C:/Users/86135/.gemini/antigravity/sc
 | **粗排定位** | 粗排用了 3 个 350 树、全特征的 LightGBM LambdaRank，本身就是最强的精排；精排又把 `rough_score_*` 当输入特征，导致"级联倒挂" | 粗排改用 **COLD-style 轻量多任务 MLP**（仅用便宜特征、全空间 listwise 损失、val `Recall@K_pre` 早停）；粗排分数默认不输入精排 |
 | **OOF 与特征漂移** | 两层 expanding OOF 浪费约一半训练会话；`item_*_count` 等绝对计数随窗口变长发生尺度漂移 | 改为 **Kaggle 式对称双时间窗**（W-train / W-eval）；商品统计统一采用 **固定 1d / 7d 窗口与比率**，训练/评估分布一致 |
 | **数据与性能** | 仅随机抽 40 万会话拟合召回（OOV 达 32%）；纯 Python 循环无法扩到全量 2.16 亿事件 | **Polars 向量化 + 分区计算**：召回资产在切分点前的**全量事件**上拟合，仅对排序 query 抽样 |
-| **召回模型** | Word2Vec 慢且弱；ItemCF 与 covis 高度重叠；按 session max 归一求和截断丢 rank 信息 | 3× Co-visitation + 向量化 Transition + **Swing** + **SASRec 双塔（logQ 校正）**；按通道配额 Union 保留 `score/rrank/hit` |
+| **召回模型** | Word2Vec 慢且弱；ItemCF 与 covis 高度重叠；按 session max 归一求和截断丢 rank 信息 | 6 路正交召回（History + 3×Covis + 有向 Transition + **SASRec+logQ** 双塔，热门仅作冷启动兜底）；加权 RRF Union 保留 `score/rrank/hit` |
 | **精排模型与损失** | 深度精排用 pointwise BCE + 负采样，与 Recall@20 目标错位；缺少全候选交叉相似度特征 | **LightGBM LambdaRank + HSTU 请求级排序器**（相对位置/时间 bias + 列表级 Candidate Self-Attention + 全空间 listwise 损失）双路融合 |
 | **评估口径** | 旧版固定截断后 20% 导致订单大量在历史内复购（0.757 不可与公开 Kaggle CV 对比） | 主口径对齐 Kaggle 随机截断，同时在 `eval_protocols: [random, fraction]` 中并列输出旧口径 |
 
@@ -107,7 +107,7 @@ scripts/
   run_pipeline.py        # v2 全链路 CLI 入口（支持 --set 覆盖参数）
 src/
   data/                  # otto.py (加载/转换), split.py (双时间窗切分), synthetic.py
-  retrieval/             # covisit.py (3x covis + transition + history + pop), swing.py, sasrec.py, merge.py
+  retrieval/             # covisit.py (3x covis + transition + history + pop fallback), sasrec.py, merge.py
   features/              # build.py (固定窗商品统计 + 便宜粗排特征 + 富精排交叉特征)
   prerank/               # cold.py (COLD SE-MLP + 全空间 listwise + 2折 OOF + RankFlow 蒸馏)
   ranking/               # gbdt.py (LightGBM LambdaRank), hstu_ranker.py (HSTU 请求级精排), blend.py

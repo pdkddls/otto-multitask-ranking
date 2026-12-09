@@ -34,28 +34,19 @@ retrieval:
   max_query_history: 25
   max_candidates: 200
   pop_days: 7
+  fallback_min_candidates: 20
   quotas:
     hist: 40
     covis_clicks: 40
     covis_co: 40
     covis_b2b: 30
     trans: 30
-    swing: 25
     sasrec: 40
-    pop: 20
   matrices:
     topk: 30
     n_parts: 1
     chunk_sessions: 50000
     tail: 30
-  swing:
-    enabled: true
-    alpha: 1.0
-    topk: 25
-    n_parts: 1
-    max_users_per_item: 25
-    max_items_per_user: 25
-    recent_days: 14
   sasrec:
     enabled: true
     dim: 32

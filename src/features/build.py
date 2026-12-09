@@ -8,7 +8,6 @@ All item statistics use fixed-length trailing windows (1 day and 7 days ending a
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
 
 import numpy as np
 import polars as pl
@@ -401,7 +400,6 @@ def build_ranker_features(
         ("cc", assets.covis_clicks),
         ("co", assets.covis_co),
         ("b2b", assets.covis_b2b),
-        ("sw", assets.swing),
     ):
         cross = _cross_matrix_features(preranked, history, mat, prefix=prefix, recent_n=recent_n)
         df = df.join(cross, on=["session", "aid"], how="left")
