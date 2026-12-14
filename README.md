@@ -4,10 +4,6 @@
 
 v2 对 v1（已归档至 [legacy/](legacy/)）进行了架构重构，以 **Polars** 与 **PyTorch / LightGBM** 实现全链路数据处理、召回、粗排与精排模块。
 
-> **当前验证状态**
-> - **已验证**：本地合成数据端到端冒烟（`configs/v2_smoke.yaml`）及 23 项单元测试（`pytest -v` 全部通过）。
-> - **待运行**：全量 OTTO 数据集（`configs/v2_full.yaml`）的训练与对比实验尚未运行，本文档不列出任何未实测的全量指标或收益结论。
-
 ---
 
 ## 一、代码架构
@@ -59,7 +55,7 @@ OTTO 事件日志 (Polars, Int32/Int8 紧凑 Parquet)
 
 ## 三、快速开始
 
-### 1. 本地 CPU 合成数据冒烟与单元测试（已验证，约 20–40 秒）
+### 1. 本地 CPU 合成数据冒烟与单元测试
 
 ```bash
 pip install -r requirements.txt
@@ -69,7 +65,7 @@ python scripts/run_pipeline.py --config configs/v2_smoke.yaml --output artifacts
 
 运行后会在 `artifacts/v2_smoke/` 输出 `metrics.json`、`model_info.json` 与 `test_predictions.parquet`。
 
-### 2. 全量 OTTO 数据运行入口（待实测）
+### 2. 全量 OTTO 数据运行入口
 
 ```bash
 # 1) 准备依赖并将 train.jsonl 流式转换为紧凑 Parquet
