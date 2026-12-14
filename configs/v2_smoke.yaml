@@ -1,4 +1,4 @@
-# Fast local CPU / synthetic smoke config (< 60s end-to-end)
+# Fast local CPU / synthetic smoke config (< 60s end-to-end, exercises full distill + e2e re-eval path)
 seed: 2026
 cache_stages: false
 
@@ -64,12 +64,16 @@ features:
   cross_recent_n: 6
 
 pre_rank:
-  enabled: true
+  mode: cold
   topk_per_task:
     clicks: 50
     carts: 45
     orders: 35
+  budget: 60
+  exact_budget: true
+  union_rrf_k: 5.0
   temperature: 1.5
+  session_weight_mode: uniform
   pass_scores_to_ranker: false
   hidden_dims: [64, 32]
   dropout: 0.1
@@ -79,8 +83,11 @@ pre_rank:
   patience: 2
   task_weights: [0.2, 0.35, 0.45]
   distill:
-    enabled: true
+    mode: kd
     holdout_fraction: 0.15
+    teacher_pool: prerank
+    eval_end_to_end: true
+    eval_chunk_sessions: 200
     alpha: 0.4
     teacher_temperature: 0.5
     student_temperature: 1.0
@@ -98,6 +105,10 @@ ranking:
     n_jobs: 4
   hstu:
     enabled: true
+    history_encoder: hstu
+    use_cgc: true
+    use_cart_to_order_residual: true
+    session_weight_mode: uniform
     embedding_dim: 16
     model_dim: 64
     num_heads: 4

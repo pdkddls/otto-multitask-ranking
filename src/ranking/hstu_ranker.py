@@ -103,29 +103,66 @@ class HSTUBlock(nn.Module):
         causal_allowed : [L, L] bool (True where j <= i)
         """
         bsz, seq_len, dim = x.shape
-        h = self.in_norm(x)
-        u, v, q, k = F.silu(self.uvqk(h)).chunk(4, dim=-1)
+        x_dtype = x.dtype
+        # Keep QK/SiLU/context accumulation strictly FP32 under CUDA AMP to prevent FP16 overflow.
+        with torch.amp.autocast("cuda", enabled=False):
+            h = self.in_norm(x.float())
+            u, v, q, k = F.silu(F.linear(h, self.uvqk.weight.float(), self.uvqk.bias.float())).chunk(4, dim=-1)
 
-        q = q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)  # [B, H, L, Dh]
-        k = k.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            q = q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)  # [B, H, L, Dh]
+            k = k.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            v = v.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
 
-        # Pairwise scores + relative position/time biases -> pointwise SiLU attention.
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, L, L]
-        pos_b = self.rel_pos_bias(rel_pos).permute(2, 0, 1).unsqueeze(0)  # [1, H, L, L]
-        time_b = self.rel_time_bias(rel_time_bucket).permute(0, 3, 1, 2)  # [B, H, L, L]
-        attn = F.silu(scores + pos_b + time_b)
+            # Pairwise scores + relative position/time biases -> pointwise SiLU attention.
+            scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, L, L]
+            pos_b = self.rel_pos_bias(rel_pos).float().permute(2, 0, 1).unsqueeze(0)  # [1, H, L, L]
+            time_b = self.rel_time_bias(rel_time_bucket).float().permute(0, 3, 1, 2)  # [B, H, L, L]
+            attn = F.silu(scores + pos_b + time_b)
 
-        # Mask out future positions and padding keys; normalise by causal key count.
-        valid_pair = causal_allowed.unsqueeze(0) & history_mask.unsqueeze(1)  # [B, L, L]
-        attn = attn.masked_fill(~valid_pair.unsqueeze(1), 0.0)
-        denom = valid_pair.sum(dim=-1, keepdim=True).clamp(min=1).to(attn.dtype).unsqueeze(1)
-        attn = self.drop(attn / denom)
+            # Mask out future positions and padding keys; normalise by causal key count.
+            valid_pair = causal_allowed.unsqueeze(0) & history_mask.unsqueeze(1)  # [B, L, L]
+            attn = attn.masked_fill(~valid_pair.unsqueeze(1), 0.0)
+            denom = valid_pair.sum(dim=-1, keepdim=True).clamp(min=1).to(attn.dtype).unsqueeze(1)
+            attn = self.drop(attn / denom)
 
-        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, seq_len, dim)
-        gated = self.attn_norm(ctx) * u
-        out = x + self.drop(self.out_proj(gated))
-        return out.masked_fill(~history_mask.unsqueeze(-1), 0.0)
+            ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+            gated = self.attn_norm(ctx) * u
+            out = x.float() + self.drop(F.linear(gated, self.out_proj.weight.float(), self.out_proj.bias.float()))
+        return out.to(x_dtype).masked_fill(~history_mask.unsqueeze(-1), 0.0)
+
+
+class TransformerHistoryBlock(nn.Module):
+    """Standard causal Transformer block for clean Transformer-vs-HSTU ablation."""
+
+    def __init__(self, model_dim: int, num_heads: int, ffn_mult: int = 2, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.norm = RMSNorm(model_dim)
+        self.attn = nn.MultiheadAttention(model_dim, num_heads, dropout=dropout, batch_first=True)
+        self.ffn_norm = RMSNorm(model_dim)
+        self.ffn = SwiGLUFFN(model_dim, model_dim * ffn_mult, dropout=dropout)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        history_mask: torch.Tensor,
+        rel_pos: torch.Tensor,
+        rel_time_bucket: torch.Tensor,
+        causal_allowed: torch.Tensor,
+    ) -> torch.Tensor:
+        h = self.norm(x)
+        # nn.MultiheadAttention uses True = disallowed in bool attn_mask.
+        out, _ = self.attn(
+            h,
+            h,
+            h,
+            attn_mask=~causal_allowed,
+            key_padding_mask=~history_mask,
+            need_weights=False,
+        )
+        x = x + self.drop(out)
+        x = x + self.drop(self.ffn(self.ffn_norm(x)))
+        return x.masked_fill(~history_mask.unsqueeze(-1), 0.0)
 
 
 class CrossHistoryBlock(nn.Module):
@@ -232,15 +269,24 @@ class HSTURequestRankerNet(nn.Module):
         num_shared_experts: int = 2,
         num_task_experts: int = 2,
         dropout: float = 0.1,
+        history_encoder: str = "hstu",
+        use_cgc: bool = True,
+        use_cart_to_order_residual: bool = True,
     ) -> None:
         super().__init__()
+        if history_encoder not in ("hstu", "transformer"):
+            raise ValueError(f"Unknown history_encoder: {history_encoder}")
         self.history_max_len = history_max_len
         self.num_time_buckets = num_time_buckets
+        self.history_encoder = history_encoder
+        self.use_cgc = bool(use_cgc)
+        self.use_cart_to_order_residual = bool(use_cart_to_order_residual)
 
         # 0 = PAD, 1 = OOV, 2..num_items = known items
         self.item_emb = nn.Embedding(num_items + 1, embedding_dim, padding_idx=0)
         self.type_emb = nn.Embedding(4, embedding_dim, padding_idx=0)
         self.hist_in_proj = nn.Linear(embedding_dim, model_dim)
+        self.hist_pos_emb = nn.Embedding(history_max_len, model_dim) if history_encoder == "transformer" else None
 
         self.dense_norm = nn.LayerNorm(dense_dim)
         self.dense_se = SEFeatureGate(dense_dim)
@@ -252,28 +298,49 @@ class HSTURequestRankerNet(nn.Module):
             nn.Linear(model_dim, model_dim),
         )
 
-        self.history_blocks = nn.ModuleList(
-            [
-                HSTUBlock(model_dim, num_heads, history_max_len, num_time_buckets, dropout)
-                for _ in range(history_layers)
-            ]
-        )
+        if history_encoder == "hstu":
+            self.history_blocks = nn.ModuleList(
+                [
+                    HSTUBlock(model_dim, num_heads, history_max_len, num_time_buckets, dropout)
+                    for _ in range(history_layers)
+                ]
+            )
+        else:
+            self.history_blocks = nn.ModuleList(
+                [
+                    TransformerHistoryBlock(model_dim, num_heads, ffn_mult, dropout)
+                    for _ in range(history_layers)
+                ]
+            )
         self.cross_blocks = nn.ModuleList(
             [CrossHistoryBlock(model_dim, num_heads, ffn_mult, dropout) for _ in range(cross_layers)]
         )
         self.list_blocks = nn.ModuleList(
             [ListContextBlock(model_dim, num_heads, ffn_mult, dropout) for _ in range(list_layers)]
         )
-        self.cgc = CGCBlock(
-            model_dim=model_dim,
-            num_shared_experts=num_shared_experts,
-            num_task_experts=num_task_experts,
-            ffn_mult=ffn_mult,
-            dropout=dropout,
-        )
+        if self.use_cgc:
+            self.cgc: CGCBlock | None = CGCBlock(
+                model_dim=model_dim,
+                num_shared_experts=num_shared_experts,
+                num_task_experts=num_task_experts,
+                ffn_mult=ffn_mult,
+                dropout=dropout,
+            )
+            self.shared_post_norm: RMSNorm | None = None
+            self.shared_post_ffn: SwiGLUFFN | None = None
+            self.shared_post_drop: nn.Dropout | None = None
+        else:
+            self.cgc = None
+            self.shared_post_norm = RMSNorm(model_dim)
+            self.shared_post_ffn = SwiGLUFFN(model_dim, model_dim * ffn_mult, dropout=dropout)
+            self.shared_post_drop = nn.Dropout(dropout)
         # One-way detached funnel residual: carts -> orders (forward help, no backward pollution).
-        self.cart_to_order_proj = nn.Linear(model_dim, model_dim)
-        self.cart_to_order_gate = nn.Sequential(nn.Linear(model_dim * 2, model_dim), nn.Sigmoid())
+        self.cart_to_order_proj = nn.Linear(model_dim, model_dim) if self.use_cart_to_order_residual else None
+        self.cart_to_order_gate = (
+            nn.Sequential(nn.Linear(model_dim * 2, model_dim), nn.Sigmoid())
+            if self.use_cart_to_order_residual
+            else None
+        )
         self.task_heads = nn.ModuleDict(
             {
                 task: nn.Sequential(
@@ -306,6 +373,9 @@ class HSTURequestRankerNet(nn.Module):
             raise ValueError("Every session must contain at least one observed history event")
 
         h = self.hist_in_proj(self.item_emb(history_items) + self.type_emb(history_types))
+        if self.hist_pos_emb is not None:
+            pos_ids = torch.arange(seq_len, device=history_items.device).unsqueeze(0)
+            h = h + self.hist_pos_emb(pos_ids)
         h = h.masked_fill(~mask.unsqueeze(-1), 0.0)
 
         # Pairwise log2 time-gap buckets in seconds: |ts_i - ts_j| -> [0, num_time_buckets - 1]
@@ -340,12 +410,21 @@ class HSTURequestRankerNet(nn.Module):
         for block in self.list_blocks:
             cand = block(cand, candidate_mask)
 
-        h_tasks = self.cgc(cand, candidate_mask)
-        h_cart_det = h_tasks["carts"].detach()
-        gate_c2o = self.cart_to_order_gate(torch.cat([h_tasks["orders"], h_cart_det], dim=-1))
-        h_tasks["orders"] = (h_tasks["orders"] + gate_c2o * self.cart_to_order_proj(h_cart_det)).masked_fill(
-            ~candidate_mask.unsqueeze(-1), 0.0
-        )
+        if self.cgc is not None:
+            h_tasks = self.cgc(cand, candidate_mask)
+        else:
+            assert self.shared_post_norm is not None and self.shared_post_ffn is not None and self.shared_post_drop is not None
+            shared = (cand + self.shared_post_drop(self.shared_post_ffn(self.shared_post_norm(cand)))).masked_fill(
+                ~candidate_mask.unsqueeze(-1), 0.0
+            )
+            h_tasks = {task: shared for task in TASKS}
+
+        if self.use_cart_to_order_residual and self.cart_to_order_gate is not None and self.cart_to_order_proj is not None:
+            h_cart_det = h_tasks["carts"].detach()
+            gate_c2o = self.cart_to_order_gate(torch.cat([h_tasks["orders"], h_cart_det], dim=-1))
+            h_tasks["orders"] = (h_tasks["orders"] + gate_c2o * self.cart_to_order_proj(h_cart_det)).masked_fill(
+                ~candidate_mask.unsqueeze(-1), 0.0
+            )
 
         logits = torch.cat([self.task_heads[task](h_tasks[task]) for task in TASKS], dim=-1)  # [B, C, 3]
         return logits.masked_fill(~candidate_mask.unsqueeze(-1), 0.0)
@@ -371,6 +450,40 @@ class _Vocab:
         return frame.join(mapping, on=col, how="left", maintain_order="left").with_columns(
             pl.col(out_col).fill_null(1).cast(pl.Int32)
         )
+
+    def oov_stats(
+        self,
+        history: pl.DataFrame,
+        candidates: pl.DataFrame,
+        labels: pl.DataFrame | None = None,
+    ) -> dict[str, float]:
+        """Measure OOV rates across history tokens, candidates and ground-truth positives."""
+        known = pl.DataFrame({"aid": self.aids, "_known": np.ones(len(self.aids), dtype=np.int8)})
+        stats: dict[str, float] = {"vocab_items": float(len(self.aids))}
+        if history.height:
+            h_m = history.select("aid").join(known, on="aid", how="left")
+            stats["history_tokens_total"] = float(h_m.height)
+            stats["history_tokens_oov_rate"] = float(h_m["_known"].is_null().mean())
+        if candidates.height:
+            c_m = candidates.select("aid").join(known, on="aid", how="left")
+            stats["candidates_total"] = float(c_m.height)
+            stats["candidates_oov_rate"] = float(c_m["_known"].is_null().mean())
+        if labels is not None and labels.height:
+            pos = labels.filter(
+                (pl.col("y_clicks") == 1) | (pl.col("y_carts") == 1) | (pl.col("y_orders") == 1)
+            ).select("session", "aid")
+            if pos.height:
+                p_m = pos.join(known, on="aid", how="left")
+                stats["gt_pos_total"] = float(p_m.height)
+                stats["gt_pos_oov_rate"] = float(p_m["_known"].is_null().mean())
+                cand_keys = candidates.select("session", "aid").unique()
+                recalled = p_m.join(cand_keys, on=["session", "aid"], how="semi")
+                unrecalled = p_m.join(cand_keys, on=["session", "aid"], how="anti")
+                if recalled.height:
+                    stats["gt_pos_recalled_oov_rate"] = float(recalled["_known"].is_null().mean())
+                if unrecalled.height:
+                    stats["gt_pos_unrecalled_oov_rate"] = float(unrecalled["_known"].is_null().mean())
+        return stats
 
 
 def _pack_request_data(
@@ -494,6 +607,7 @@ class HSTUPrecisionRanker:
         self.mean: np.ndarray | None = None
         self.std: np.ndarray | None = None
         self.model: HSTURequestRankerNet | None = None
+        self.oov_diagnostics: dict[str, dict[str, float]] = {}
 
     def fit(
         self,
@@ -509,6 +623,25 @@ class HSTUPrecisionRanker:
 
         max_len = int(cfg.get("history_max_len", 50))
         self.vocab = _Vocab.fit(train_history, train_frame, min_count=int(cfg.get("min_item_count", 2)))
+        tr_oov = self.vocab.oov_stats(train_history, train_frame)
+        self.oov_diagnostics["train"] = tr_oov
+        LOGGER.info(
+            "hstu vocab=%d | train OOV: hist=%.2f%%, cand=%.2f%%",
+            len(self.vocab.aids),
+            100.0 * tr_oov.get("history_tokens_oov_rate", 0.0),
+            100.0 * tr_oov.get("candidates_oov_rate", 0.0),
+        )
+        if val_frame is not None and val_history is not None:
+            va_oov = self.vocab.oov_stats(val_history, val_frame, val_labels)
+            self.oov_diagnostics["val"] = va_oov
+            LOGGER.info(
+                "hstu val OOV: hist=%.2f%%, cand=%.2f%%, gt_pos=%.2f%% (recalled=%.2f%%, unrecalled=%.2f%%)",
+                100.0 * va_oov.get("history_tokens_oov_rate", 0.0),
+                100.0 * va_oov.get("candidates_oov_rate", 0.0),
+                100.0 * va_oov.get("gt_pos_oov_rate", 0.0),
+                100.0 * va_oov.get("gt_pos_recalled_oov_rate", 0.0),
+                100.0 * va_oov.get("gt_pos_unrecalled_oov_rate", 0.0),
+            )
         packed_tr = _pack_request_data(
             train_frame, train_history, self.feature_cols, self.vocab, max_len, with_labels=True, keep_frame=False
         )
@@ -534,6 +667,9 @@ class HSTUPrecisionRanker:
             num_shared_experts=int(cfg.get("num_shared_experts", 2)),
             num_task_experts=int(cfg.get("num_task_experts", 2)),
             dropout=float(cfg.get("dropout", 0.1)),
+            history_encoder=str(cfg.get("history_encoder", "hstu")),
+            use_cgc=bool(cfg.get("use_cgc", True)),
+            use_cart_to_order_residual=bool(cfg.get("use_cart_to_order_residual", True)),
         ).to(self.device)
 
         epochs = int(cfg.get("epochs", 10))
@@ -542,6 +678,8 @@ class HSTUPrecisionRanker:
         wd = float(cfg.get("weight_decay", 1e-4))
         patience = int(cfg.get("patience", 3))
         tw = tuple(float(w) for w in cfg.get("task_weights", [0.15, 0.30, 0.55]))
+        sw_mode = str(cfg.get("session_weight_mode", "uniform"))
+        eval_k = int(cfg.get("eval_topk", 20))
         use_amp = self.device.type == "cuda"
 
         opt = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=wd)
@@ -576,6 +714,8 @@ class HSTUPrecisionRanker:
                         batch["labels"].to(self.device),
                         batch["candidate_mask"].to(self.device),
                         task_weights=tw,
+                        session_weight_mode=sw_mode,
+                        eval_k=eval_k,
                     )
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Non-finite HSTU ranker loss")

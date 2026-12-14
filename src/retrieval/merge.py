@@ -1,4 +1,4 @@
-"""6-channel retrieval bundle and weighted-RRF union merge with cold-start fallback.
+"""6-channel retrieval bundle, weighted-RRF union merge, diagnostics, and persistence.
 
 The 6 active channels are intentionally orthogonal:
 1. ``hist``         : within-session type & recency weighted revisits.
@@ -14,11 +14,14 @@ polluting normal sessions with generic popular negatives.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import polars as pl
 
+from src.evaluation.metrics import candidate_coverage
 from src.retrieval.covisit import (
     build_covisitation,
     build_transition,
@@ -28,7 +31,7 @@ from src.retrieval.covisit import (
     transition_recall,
 )
 from src.retrieval.sasrec import SASRecRetriever
-from src.utils import LOGGER, timer
+from src.utils import LOGGER, TASKS, save_json, timer
 
 DEFAULT_CHANNEL_WEIGHTS = {
     "hist": 2.5,
@@ -72,6 +75,35 @@ class RetrievalAssets:
             covis_b2b=covis_b2b,
             transition=transition,
             pop=pop,
+            sasrec=sasrec,
+        )
+
+    def save(self, directory: str | Path) -> Path:
+        root = Path(directory)
+        root.mkdir(parents=True, exist_ok=True)
+        self.covis_clicks.write_parquet(root / "covis_clicks.parquet")
+        self.covis_co.write_parquet(root / "covis_co.parquet")
+        self.covis_b2b.write_parquet(root / "covis_b2b.parquet")
+        self.transition.write_parquet(root / "transition.parquet")
+        self.pop.write_parquet(root / "pop.parquet")
+        has_sasrec = self.sasrec is not None
+        if self.sasrec is not None:
+            self.sasrec.save(root / "sasrec")
+        save_json({"has_sasrec": has_sasrec}, root / "meta.json")
+        return root
+
+    @classmethod
+    def load(cls, directory: str | Path) -> "RetrievalAssets":
+        root = Path(directory)
+        with (root / "meta.json").open("r", encoding="utf-8") as f:
+            meta = json.load(f)
+        sasrec = SASRecRetriever.load(root / "sasrec") if meta.get("has_sasrec", False) else None
+        return cls(
+            covis_clicks=pl.read_parquet(root / "covis_clicks.parquet"),
+            covis_co=pl.read_parquet(root / "covis_co.parquet"),
+            covis_b2b=pl.read_parquet(root / "covis_b2b.parquet"),
+            transition=pl.read_parquet(root / "transition.parquet"),
+            pop=pl.read_parquet(root / "pop.parquet"),
             sasrec=sasrec,
         )
 
@@ -219,3 +251,59 @@ def merge_channels(
         merged.height / max(n_sess, 1),
     )
     return merged
+
+
+def diagnose_recall_channels(
+    merged: pl.DataFrame,
+    labels: pl.DataFrame,
+    k: int = 20,
+    max_candidates: int = 300,
+) -> dict[str, Any]:
+    """Compute per-channel coverage, unique positive contribution, overlap and cap-hit rate."""
+    hit_cols = [c for c in merged.columns if c.startswith("hit_")]
+    if merged.height == 0 or not hit_cols:
+        return {}
+    counts = merged.group_by("session").agg(pl.len().alias("n"))
+    cap_hit_rate = float((counts["n"] >= max_candidates).mean()) if max_candidates > 0 and counts.height else 0.0
+    mean_hits = float(merged["recall_channel_hits"].mean()) if "recall_channel_hits" in merged.columns else 0.0
+    p50 = float(counts["n"].quantile(0.5)) if counts.height else 0.0
+    p95 = float(counts["n"].quantile(0.95)) if counts.height else 0.0
+
+    pos_union = labels.filter(
+        (pl.col("y_clicks") == 1) | (pl.col("y_carts") == 1) | (pl.col("y_orders") == 1)
+    ).select("session", "aid", *(f"y_{t}" for t in TASKS))
+    pos_hits = merged.select("session", "aid", "recall_channel_hits", *hit_cols).join(
+        pos_union, on=["session", "aid"], how="inner"
+    )
+
+    per_channel: dict[str, dict[str, float]] = {}
+    summary_parts: list[str] = []
+    for hcol in hit_cols:
+        cname = hcol[len("hit_") :]
+        ch_df = merged.filter(pl.col(hcol) > 0.0).select("session", "aid")
+        cov = candidate_coverage(ch_df, labels, k=k)
+        solo_df = pos_hits.filter((pl.col(hcol) > 0.0) & (pl.col("recall_channel_hits") == 1.0))
+        entry = {
+            "weighted_coverage": cov[f"weighted_coverage@{k}"],
+            "unique_pos_pairs": float(solo_df.height),
+            "unique_pos_orders": float(solo_df["y_orders"].sum()) if solo_df.height else 0.0,
+            "mean_candidates": float(ch_df.height / max(counts.height, 1)),
+        }
+        per_channel[cname] = entry
+        summary_parts.append(f"{cname}:cov={entry['weighted_coverage']:.4f}/uniq_ord={int(entry['unique_pos_orders'])}")
+
+    LOGGER.info(
+        "recall diag: cap_hit=%.1f%%, cands(p50=%.0f,p95=%.0f), mean_ch_overlap=%.2f | %s",
+        100.0 * cap_hit_rate,
+        p50,
+        p95,
+        mean_hits,
+        " | ".join(summary_parts),
+    )
+    return {
+        "cap_hit_rate": cap_hit_rate,
+        "cands_p50": p50,
+        "cands_p95": p95,
+        "mean_channel_overlap": mean_hits,
+        "channels": per_channel,
+    }

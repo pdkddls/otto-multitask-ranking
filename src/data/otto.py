@@ -107,7 +107,7 @@ def load_events(path: str | Path, max_sessions: int | None = None) -> pl.DataFra
         lazy = pl.scan_parquet(path if path.is_file() else str(path / "*.parquet"))
         if max_sessions is not None:
             keep = lazy.select(pl.col("session").unique(maintain_order=True).head(max_sessions))
-            lazy = lazy.join(keep, on="session", how="semi")
+            lazy = lazy.join(keep, on="session", how="semi", maintain_order="left")
         frame = lazy.collect()
     elif suffix in {".jsonl", ".json"}:
         lines: list[bytes] = []

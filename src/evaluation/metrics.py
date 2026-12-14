@@ -69,6 +69,39 @@ def evaluate_ranking(
     return out
 
 
+def ranking_hits_per_task(
+    frame: pl.DataFrame,
+    labels: pl.DataFrame,
+    score_cols: dict[str, str],
+    k: int = 20,
+) -> dict[str, int]:
+    """Count exact top-K hits per task on a complete-session chunk (for exact chunked eval)."""
+    hits_out: dict[str, int] = {}
+    for task in TASKS:
+        chosen = topk_frame(frame, score_cols[task], k)
+        pos = labels.filter(pl.col(f"y_{task}") == 1).select("session", "aid")
+        hits_out[task] = int(chosen.join(pos, on=["session", "aid"], how="inner").height)
+    return hits_out
+
+
+def finalize_ranking_metrics(
+    hit_counts: dict[str, int],
+    full_labels: pl.DataFrame,
+    k: int = 20,
+    prefix: str = "",
+) -> dict[str, float]:
+    """Divide accumulated per-task hit counts by full GT denominators (exact chunked parity)."""
+    out: dict[str, float] = {}
+    weighted = 0.0
+    for task in TASKS:
+        denom = gt_denominator(full_labels, task, k)
+        rec = float(hit_counts.get(task, 0)) / denom if denom > 0 else 0.0
+        out[f"{prefix}recall@{k}_{task}"] = rec
+        weighted += TASK_WEIGHTS[task] * rec
+    out[f"{prefix}weighted_recall@{k}"] = weighted
+    return out
+
+
 def candidate_coverage(frame: pl.DataFrame, labels: pl.DataFrame, k: int = 20, prefix: str = "") -> dict[str, float]:
     """Upper bound of Recall@K reachable by any ranker on this candidate set."""
     out: dict[str, float] = {}

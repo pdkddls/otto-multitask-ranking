@@ -22,16 +22,16 @@ v2 对 v1（已归档至 [legacy/](legacy/)）进行了彻底重构，修复了�
   │     └─ ⑥ SASRec 双塔向量召回 (因果 Transformer + 混合负采样 + logQ 纠偏)
   │     → 通道加权 RRF Union (上限 300), 保留各路 score/rrank/hit; 仅对冷启动稀疏会话(<20)热门兜底
   │
-  ├─▶ [阶段 2: COLD-style 轻量粗排 (~60-120 候选/会话)]
-  │     ├─ 仅用 41 维轻量基础特征 (召回通道信号 + 轻量会话/历史交互 + 固定 7 天商品统计)
+  ├─▶ [阶段 2: COLD-style 轻量粗排 (精确固定预算 B=90 候选/会话)]
+  │     ├─ 仅用 43 维轻量基础特征 (召回通道信号 + 轻量会话/加购时序交互 + 固定 7 天商品统计)
   │     ├─ 模型: SE-Block 特征门控 + 轻量共享 MLP + 三任务头 (~1/100 HSTU 非嵌入参数量)
-  │     ├─ 目标: 全空间 Listwise Softmax CE (temperature=1.5), 分任务配额 {clicks:60, carts:50, orders:40}
-  │     ├─ 2 折 Session-Hash 交叉拟合筛选精排训练集 (折内 10% 早停, 消除 in-sample 选择偏差)
+  │     ├─ 目标: 全空间 Listwise Softmax CE (temperature=1.5), 固定预算并集 min(90, N_recall) + 真实 GT 覆盖率早停
+  │     ├─ 2 折 Session-Hash 交叉拟合筛选精排训练集 (折内 10% 真实 GT 早停, 消除 in-sample 选择偏差)
   │     ├─ 粗排分数默认不喂给精排 (避免"抄分数"与分布偏移)
-  │     └─ 可选 RankFlow 全空间后蒸馏 (第 3 周留 10% 独立盲测蒸馏集, 精排对全召回池零重训打软标签 + 精确 KL)
+  │     └─ 可选 RankFlow 盲测后蒸馏 (支持同 90/10 公平消融 none/sup_only/kd + 受控粗排教师池 + 冻结精排端到端闭环评估)
   │
   └─▶ [阶段 3: 双路精排 + 分任务融合 (Top-20)]
-        ├─ 富特征 (72 维, Polars): 全候选 4 矩阵交叉相似度 + 全候选 SASRec 余弦
+        ├─ 富特征 (76 维, Polars): 全候选 4 矩阵交叉相似度 + 最近加购锚点共现 + 全候选 SASRec 余弦
         │                         + 商品 1d/7d 趋势 + 会话内相对排名
         ├─ 精排 A: LightGBM LambdaRank (按任务剔除全 0 会话 + val NDCG@20 早停)
         ├─ 精排 B: HSTU-style 请求级深度排序器 (共享 HSTU 历史编码 + 候选 Cross-Attn
@@ -80,17 +80,31 @@ python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/
 #### 常用消融实验命令（通过 `--set` 动态覆盖）
 
 ```bash
-# 消融 1: 关闭 SASRec 向量召回
-python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_no_sasrec \
-  --set retrieval.sasrec.enabled=false
+# 消融 1: 验证有无粗排 & 同预算 RRF 粗排基线
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_rrf_prerank \
+  --set pre_rank.mode=rrf
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_no_prerank \
+  --set pre_rank.mode=none
 
-# 消融 2: 验证粗排分数是否喂给精排的影响
-python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_pass_prerank \
-  --set pre_rank.pass_scores_to_ranker=true
+# 消融 2: 公平 90/10 盲测蒸馏三组对照 (none vs sup_only vs kd, 含端到端精排重评)
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_distill_90_base \
+  --set pre_rank.distill.holdout_fraction=0.10 --set pre_rank.distill.mode=none
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_distill_90_sup \
+  --set pre_rank.distill.holdout_fraction=0.10 --set pre_rank.distill.mode=sup_only
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_distill_90_kd \
+  --set pre_rank.distill.holdout_fraction=0.10 --set pre_rank.distill.mode=kd
 
-# 消融 3: 仅跑 LightGBM 或仅跑 HSTU 精排
+# 消融 3: HSTU vs 标准 Causal Transformer / 关闭 ListAttn / 关闭 CGC / 关闭残差
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_transformer \
+  --set ranking.hstu.history_encoder=transformer
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_no_list \
+  --set ranking.hstu.list_layers=0 --set ranking.hstu.use_cgc=false
+
+# 消融 4: 双路精排互补性 (仅 LightGBM / 仅 HSTU) & 14d 等长滑窗
 python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_hstu_only \
   --set ranking.lgbm.enabled=false
+python scripts/run_pipeline.py --config configs/v2_full.yaml --output artifacts/ablation_14d_lookback \
+  --set split.asset_lookback_days=14
 ```
 
 ---

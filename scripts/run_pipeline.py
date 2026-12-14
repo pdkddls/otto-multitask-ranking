@@ -38,10 +38,12 @@ def main() -> None:
         cfg["data"]["path"] = args.data
 
     dcfg = cfg["data"]
+    if args.max_sessions is not None:
+        dcfg["max_sessions"] = int(args.max_sessions)
     if dcfg.get("source") == "synthetic":
         events = generate_synthetic_events(**dcfg.get("synthetic", {}), seed=int(cfg.get("seed", 2026)))
     else:
-        events = load_events(dcfg["path"], max_sessions=args.max_sessions or dcfg.get("max_sessions"))
+        events = load_events(dcfg["path"], max_sessions=dcfg.get("max_sessions"))
 
     result = run_cascade(events, cfg, args.output)
     print(json.dumps(result.metrics, ensure_ascii=False, indent=2))

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Iterator
 
+import numpy as np
 import polars as pl
 
 from src.utils import LOGGER
@@ -28,13 +29,22 @@ def _tail(events: pl.DataFrame, n: int) -> pl.DataFrame:
 
 
 def _session_chunks(events: pl.DataFrame, chunk_sessions: int) -> Iterator[pl.DataFrame]:
+    """Stream contiguous session slices without materialising all chunks in RAM."""
     if events.height == 0:
         return
-    chunked = events.with_columns(
-        ((pl.col("session").rank("dense") - 1) // max(int(chunk_sessions), 1)).alias("_chunk")
-    )
-    for part in chunked.partition_by("_chunk", maintain_order=True):
-        yield part.drop("_chunk")
+    step = max(int(chunk_sessions), 1)
+    sessions = events["session"].to_numpy()
+    change = np.flatnonzero(np.concatenate([[True], sessions[1:] != sessions[:-1], [True]]))
+    n_runs = len(change) - 1
+    if n_runs != int(events["session"].n_unique()):
+        events = events.sort("session", maintain_order=True)
+        sessions = events["session"].to_numpy()
+        change = np.flatnonzero(np.concatenate([[True], sessions[1:] != sessions[:-1], [True]]))
+        n_runs = len(change) - 1
+    for g0 in range(0, n_runs, step):
+        g1 = min(g0 + step, n_runs)
+        s0, s1 = int(change[g0]), int(change[g1])
+        yield events.slice(s0, s1 - s0)
 
 
 def _reduce(frames: list[pl.DataFrame], keys: list[str]) -> pl.DataFrame:
@@ -76,12 +86,10 @@ def build_covisitation(events: pl.DataFrame, kind: str, cfg: dict[str, Any]) -> 
     else:
         raise ValueError(f"Unknown covisitation kind: {kind}")
     ev = _tail(ev.select("session", "aid", "ts", "type"), tail)
-    chunks = list(_session_chunks(ev, chunk_sessions))
-    del ev
     outputs: list[pl.DataFrame] = []
     for part in range(n_parts):
         acc: list[pl.DataFrame] = []
-        for chunk in chunks:
+        for chunk in _session_chunks(ev, chunk_sessions):
             left = chunk if n_parts == 1 else chunk.filter(pl.col("aid") % n_parts == part)
             pairs = (
                 left.join(chunk, on="session", suffix="_y")
@@ -123,13 +131,11 @@ def build_transition(events: pl.DataFrame, cfg: dict[str, Any]) -> pl.DataFrame:
     allowed = pl.lit(False)
     for (sx, sy) in TRANSITION_WEIGHT:
         allowed |= (pl.col("type") == sx) & (pl.col("type_y") == sy)
-    chunks = list(_session_chunks(ev, chunk_sessions))
-    del ev
     keys = ["type", "type_y", "aid", "aid_y"]
     outputs: list[pl.DataFrame] = []
     for part in range(n_parts):
         acc: list[pl.DataFrame] = []
-        for chunk in chunks:
+        for chunk in _session_chunks(ev, chunk_sessions):
             left = chunk.filter(pl.col("type") < 2)
             if n_parts > 1:
                 left = left.filter(pl.col("aid") % n_parts == part)

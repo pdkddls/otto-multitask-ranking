@@ -21,21 +21,17 @@ def _prepare_lgb_group(
     frame: pl.DataFrame, feature_cols: list[str], task: str, drop_all_zero: bool
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     y_col = f"y_{task}"
-    df = frame.sort(["session", "aid"])
+    df = frame
     if drop_all_zero:
-        has_pos = (
-            df.group_by("session")
-            .agg(pl.col(y_col).sum().alias("_pos"))
-            .filter(pl.col("_pos") > 0)
-            .select("session")
-        )
-        df = df.join(has_pos, on="session", how="semi")
+        # Filter BEFORE sorting so session groups are guaranteed strictly contiguous.
+        df = df.filter(pl.col(y_col).sum().over("session") > 0)
     if df.height == 0:
         return (
             np.empty((0, len(feature_cols)), dtype=np.float32),
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.int32),
         )
+    df = df.sort(["session", "aid"])
     x = df.select(feature_cols).to_numpy().astype(np.float32, copy=False)
     y = df[y_col].to_numpy().astype(np.int32, copy=False)
     groups = df.group_by("session", maintain_order=True).len()["len"].to_numpy().astype(np.int32)

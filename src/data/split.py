@@ -120,7 +120,7 @@ def _query_sessions(events: pl.DataFrame, start_ts: int, end_ts: int) -> pl.Data
     """Sessions whose first event is in [start, end); events clipped to < end."""
     first = events.group_by("session").agg(pl.col("ts").min().alias("_first"))
     keep = first.filter((pl.col("_first") >= start_ts) & (pl.col("_first") < end_ts)).select("session")
-    return events.join(keep, on="session", how="semi").filter(pl.col("ts") < end_ts)
+    return events.join(keep, on="session", how="semi", maintain_order="left").filter(pl.col("ts") < end_ts)
 
 
 def build_windows(events: pl.DataFrame, cfg: dict[str, Any]) -> dict[str, Window]:

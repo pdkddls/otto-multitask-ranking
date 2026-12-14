@@ -1,6 +1,7 @@
 # Full OTTO production config tuned for AutoDL single RTX 4090/3090 (24GB VRAM, 60-120GB RAM).
 # Retrieval assets fit on ALL events before each window cut; ranking queries are subsampled.
-# On 120GB+ RAM machines you may raise train_query_fraction / eval_query_fraction to 0.25.
+# Default baseline uses 100% of Week 3 (distill.mode=none). For fair 90/10 distillation ablation,
+# override pre_rank.distill.holdout_fraction=0.10 and compare mode=none vs sup_only vs kd.
 seed: 2026
 cache_stages: true
 
@@ -43,7 +44,7 @@ retrieval:
   matrices:
     topk: 40
     n_parts: 8
-    chunk_sessions: 400000
+    chunk_sessions: 200000
     tail: 30
   sasrec:
     enabled: true
@@ -65,12 +66,18 @@ features:
   cross_recent_n: 8
 
 pre_rank:
-  enabled: true
+  # cold | rrf | none (rrf = exact same candidate budget using recall_rrf only)
+  mode: cold
   topk_per_task:
     clicks: 60
     carts: 50
     orders: 40
+  # Exact fixed candidate budget per session: min(budget, N_recall) for fair union-coverage early stop.
+  budget: 90
+  exact_budget: true
+  union_rrf_k: 5.0
   temperature: 1.5
+  session_weight_mode: uniform
   pass_scores_to_ranker: false
   hidden_dims: [128, 64]
   dropout: 0.1
@@ -80,8 +87,13 @@ pre_rank:
   patience: 3
   task_weights: [0.2, 0.35, 0.45]
   distill:
-    enabled: true
-    holdout_fraction: 0.10
+    # none | sup_only | kd (decoupled from holdout_fraction for fair 90/10 ablations)
+    mode: none
+    holdout_fraction: 0.0
+    # prerank (controlled same-distribution teacher pool) | full
+    teacher_pool: prerank
+    eval_end_to_end: true
+    eval_chunk_sessions: 25000
     alpha: 0.4
     teacher_temperature: 0.5
     student_temperature: 1.0
@@ -102,6 +114,11 @@ ranking:
     n_jobs: 8
   hstu:
     enabled: true
+    # hstu | transformer (for apples-to-apples HSTU vs standard Causal Transformer ablation)
+    history_encoder: hstu
+    use_cgc: true
+    use_cart_to_order_residual: true
+    session_weight_mode: uniform
     embedding_dim: 32
     model_dim: 128
     num_heads: 4

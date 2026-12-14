@@ -8,6 +8,7 @@ All item statistics use fixed-length trailing windows (1 day and 7 days ending a
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -52,6 +53,7 @@ class ItemStats:
         t1 = asset_end_ts - 86400
         w7 = assets.filter(pl.col("ts") >= t7)
         if w7.height == 0:
+            LOGGER.warning("ItemStats: 7d trailing window is empty; falling back to full asset window (%d rows)", assets.height)
             w7 = assets
         w1 = assets.filter(pl.col("ts") >= t1)
 
@@ -105,6 +107,16 @@ class ItemStats:
         )
         return cls(table=tbl)
 
+    def save(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        self.table.write_parquet(p)
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path) -> "ItemStats":
+        return cls(table=pl.read_parquet(path))
+
 
 CHEAP_ITEM_COLS = [
     "aid",
@@ -156,7 +168,10 @@ def _cheap_history_interaction(history: pl.DataFrame) -> pl.DataFrame:
             pl.col("_tw").sum().cast(pl.Float32).alias("hist_weighted_actions"),
             pl.col("ts").min().alias("_hfirst_ts"),
             pl.col("ts").max().alias("_hlast_ts"),
+            pl.col("ts").filter(pl.col("type") == 1).max().alias("_hlast_cart_ts"),
             pl.col("_pos").max().alias("_hlast_pos"),
+            pl.col("_pos").filter(pl.col("type") == 1).max().alias("_hlast_cart_pos"),
+            pl.col("_pos").filter(pl.col("type") == 2).max().alias("_hlast_order_pos"),
             pl.col("_slen").first().alias("_slen"),
             pl.col("_smax_ts").first().alias("_smax_ts"),
         )
@@ -165,12 +180,38 @@ def _cheap_history_interaction(history: pl.DataFrame) -> pl.DataFrame:
             pl.col("_hcnt").cast(pl.Float32).log1p().alias("hist_log_count"),
             (pl.col("hist_last_type_plus1") + 1.0).cast(pl.Float32).alias("hist_last_type_plus1"),
             (pl.col("_smax_ts") - pl.col("_hlast_ts")).clip(lower_bound=0).cast(pl.Float32).log1p().alias("hist_log_recency_sec"),
+            pl.when(pl.col("_hlast_cart_ts").is_not_null())
+            .then((pl.col("_smax_ts") - pl.col("_hlast_cart_ts")).clip(lower_bound=0).cast(pl.Float32).log1p())
+            .otherwise(15.0)
+            .cast(pl.Float32)
+            .alias("hist_log_recency_cart"),
+            pl.when(pl.col("_hlast_cart_pos").is_not_null())
+            .then(
+                pl.when(pl.col("_hlast_order_pos").is_null())
+                .then(1.0)
+                .otherwise((pl.col("_hlast_cart_pos") > pl.col("_hlast_order_pos")).cast(pl.Float32))
+            )
+            .otherwise(0.0)
+            .cast(pl.Float32)
+            .alias("hist_cart_after_order"),
             ((pl.col("_hlast_pos") + 1.0) / pl.col("_slen").clip(lower_bound=1)).cast(pl.Float32).alias("hist_last_pos_ratio"),
             (pl.col("_hlast_pos") == pl.col("_slen") - 1).cast(pl.Float32).alias("hist_is_last_item"),
             (pl.col("_hlast_ts") - pl.col("_hfirst_ts")).clip(lower_bound=0).cast(pl.Float32).log1p().alias("hist_log_span_sec"),
             (pl.col("_hcnt") / pl.col("_slen").clip(lower_bound=1)).cast(pl.Float32).alias("hist_share_of_session"),
         )
-        .drop(["_hcnt", "_hfirst_ts", "_hlast_ts", "_hlast_pos", "_slen", "_smax_ts"])
+        .drop(
+            [
+                "_hcnt",
+                "_hfirst_ts",
+                "_hlast_ts",
+                "_hlast_cart_ts",
+                "_hlast_pos",
+                "_hlast_cart_pos",
+                "_hlast_order_pos",
+                "_slen",
+                "_smax_ts",
+            ]
+        )
     )
 
 
@@ -193,6 +234,8 @@ def build_prerank_features(
         "hist_orders",
         "hist_last_type_plus1",
         "hist_log_recency_sec",
+        "hist_log_recency_cart",
+        "hist_cart_after_order",
         "hist_last_pos_ratio",
         "hist_is_last_item",
     )
@@ -204,13 +247,14 @@ def build_prerank_features(
     fill_zero = [
         c
         for c in df.columns
-        if c not in {"session", "aid", "hist_log_recency_sec"}
+        if c not in {"session", "aid", "hist_log_recency_sec", "hist_log_recency_cart"}
         and not c.startswith("y_")
         and df.schema[c].is_numeric()
     ]
     df = df.with_columns(
         *[pl.col(c).fill_null(0.0).fill_nan(0.0).cast(pl.Float32) for c in fill_zero],
         pl.col("hist_log_recency_sec").fill_null(15.0).fill_nan(15.0).cast(pl.Float32),
+        pl.col("hist_log_recency_cart").fill_null(15.0).fill_nan(15.0).cast(pl.Float32),
     )
     return df
 
@@ -305,11 +349,15 @@ def _sasrec_candidate_cosine(
 
     s_map = pl.DataFrame({"session": sessions, "_sidx": np.arange(len(sessions), dtype=np.int32)})
     a_map = pl.DataFrame({"aid": index.aids, "_aidx": np.arange(len(index.aids), dtype=np.int32)})
+    if s_map["session"].n_unique() != s_map.height or a_map["aid"].n_unique() != a_map.height:
+        raise ValueError("Duplicate keys detected in SASRec session/aid index maps")
+    cand_keys = candidates.select("session", "aid").unique(["session", "aid"], maintain_order=True)
     mapped = (
-        candidates.select("session", "aid")
-        .join(s_map, on="session", how="left")
-        .join(a_map, on="aid", how="left")
+        cand_keys.join(s_map, on="session", how="left", maintain_order="left")
+        .join(a_map, on="aid", how="left", maintain_order="left")
     )
+    if mapped.height != cand_keys.height:
+        raise RuntimeError(f"SASRec cosine join changed row count: {cand_keys.height} -> {mapped.height}")
     sidx = mapped["_sidx"].fill_null(-1).to_numpy()
     aidx = mapped["_aidx"].fill_null(-1).to_numpy()
     valid = (sidx >= 0) & (aidx >= 0)
@@ -324,7 +372,58 @@ def _sasrec_candidate_cosine(
             i1 = min(i0 + step, len(v_s))
             out[i0:i1] = (u_all[v_s[i0:i1]] * item_v[v_a[i0:i1]]).sum(axis=1)
         cos[valid] = out
-    return candidates.select("session", "aid").with_columns(pl.Series("x_sasrec_cos", cos, dtype=pl.Float32))
+    return mapped.select("session", "aid").with_columns(pl.Series("x_sasrec_cos", cos, dtype=pl.Float32))
+
+
+def _last_cart_anchor_features(
+    candidates: pl.DataFrame,
+    history: pl.DataFrame,
+    covis_co: pl.DataFrame,
+    covis_b2b: pl.DataFrame,
+) -> pl.DataFrame:
+    """Lookup co-visitation affinity from each session's most recent cart item to every candidate."""
+    schema = {
+        "session": pl.Int32,
+        "aid": pl.Int32,
+        "x_last_cart_co": pl.Float32,
+        "x_last_cart_b2b": pl.Float32,
+    }
+    if candidates.height == 0 or history.height == 0:
+        return pl.DataFrame(schema=schema)
+    last_cart = (
+        history.with_columns(pl.int_range(pl.len()).over("session").alias("_pos"))
+        .filter(pl.col("type") == 1)
+        .group_by("session")
+        .agg(pl.col("aid").sort_by("_pos").last().cast(pl.Int32).alias("_cart_aid"))
+    )
+    if last_cart.height == 0:
+        return pl.DataFrame(schema=schema)
+    base = candidates.select("session", "aid").join(last_cart, on="session", how="inner")
+    if base.height == 0:
+        return pl.DataFrame(schema=schema)
+    out = base
+    if covis_co.height:
+        out = out.join(
+            covis_co.select(pl.col("aid_x").alias("_cart_aid"), pl.col("aid_y").alias("aid"), pl.col("w_norm").alias("x_last_cart_co")),
+            on=["_cart_aid", "aid"],
+            how="left",
+        )
+    else:
+        out = out.with_columns(pl.lit(0.0, pl.Float32).alias("x_last_cart_co"))
+    if covis_b2b.height:
+        out = out.join(
+            covis_b2b.select(pl.col("aid_x").alias("_cart_aid"), pl.col("aid_y").alias("aid"), pl.col("w_norm").alias("x_last_cart_b2b")),
+            on=["_cart_aid", "aid"],
+            how="left",
+        )
+    else:
+        out = out.with_columns(pl.lit(0.0, pl.Float32).alias("x_last_cart_b2b"))
+    return out.select(
+        "session",
+        "aid",
+        pl.col("x_last_cart_co").fill_null(0.0).cast(pl.Float32),
+        pl.col("x_last_cart_b2b").fill_null(0.0).cast(pl.Float32),
+    )
 
 
 def _cross_transition_features(
@@ -406,6 +505,9 @@ def build_ranker_features(
 
     tr_cross = _cross_transition_features(preranked, history, assets.transition, recent_n=recent_n)
     df = df.join(tr_cross, on=["session", "aid"], how="left")
+
+    cart_anchor = _last_cart_anchor_features(preranked, history, assets.covis_co, assets.covis_b2b)
+    df = df.join(cart_anchor, on=["session", "aid"], how="left")
 
     sas_cos = _sasrec_candidate_cosine(preranked, history, assets)
     if sas_cos.height:
