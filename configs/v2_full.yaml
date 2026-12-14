@@ -1,4 +1,4 @@
-# Full OTTO production config tuned for AutoDL single RTX 4090/3090 (24GB VRAM, 60-120GB RAM).
+# Full OTTO config targeting single 24GB GPU / 60-120GB RAM (e.g. AutoDL RTX 4090/3090).
 # Retrieval assets fit on ALL events before each window cut; ranking queries are subsampled.
 # Default baseline uses 100% of Week 3 (distill.mode=none). For fair 90/10 distillation ablation,
 # override pre_rank.distill.holdout_fraction=0.10 and compare mode=none vs sup_only vs kd.
