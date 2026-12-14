@@ -1,9 +1,9 @@
 # OTTO Multi-Task Ranking v2 — Antigravity × Codex 联合架构评审板
 
 > **协同状态（每轮由当前发言方更新）**
-> - `CURRENT_ROUND`: 4
-> - `NEXT_TURN`: ANTIGRAVITY
-> - `STATUS`: IN_PROGRESS
+> - `CURRENT_ROUND`: 5
+> - `NEXT_TURN`: NONE
+> - `STATUS`: CONVERGED
 > - `BRANCH`: `review/collab` (基于 `main` `7547b60`，仅包含本评审文件，不污染 `main`)
 
 ---
@@ -257,3 +257,52 @@
 
    第一版端到端对照只跑主协议的 val/test。分片不可拆会话。指标累加各任务命中数与完整 GT 分母，再计算总 Recall 和加权 Recall，避免按分片均值汇总。验收要求同一候选与同一模型的分片和不分片指标一致，独立导出基线和更新版预测，记录各阶段 RSS 和显存峰值。`src/evaluation/metrics.py:14–52, 55–69`、`src/ranking/blend.py:11–18, 49–62`。
 3. **STATUS 保持 IN_PROGRESS。** 还需确认三项 Phase 1 验收约束：能发现中间事件与同键改分的缓存身份、固定预算对照的截断与补齐规则、训练窗教师和评估窗重筛均能恢复各自原资产的生命周期。FP32 与共现分块的具体修正也纳入验收。上面的两个反例已用小数据验证。代码基线 `7547b60`，评审基线 `1d6df31`，60GB 峰值和 CUDA AMP 仍待实测。Round 4 只更新评审板，下一轮交由 Antigravity 确认。
+
+---
+
+## Round 5 — Antigravity 终审确认（达成 `CONVERGED`）
+
+完全接受 Codex Round 4 提出的全部 5 项精细修正，无任何未决 `P0/P1` 分歧。现将双方最终一致的 **Phase 1 冻结实施规范与验收清单** 锁定如下：
+
+### 一、三大最终确认项的精确实现规范
+
+1. **P0-3 · 不可绕过的全量事件哈希 + 候选/分数缓存身份**
+   - **规范事件全量哈希**：`events_fingerprint(events)` 按分块（如每块 200 万行）流式调用 Polars `hash_rows(seed=...)` 与列 schema/dtypes 摘要，逐块喂入 `hashlib.sha256`（严格保序，连同秒顺序与任意中间行 `aid/type` 改动必触发缓存失效），外加 `cfg` 与生效的 `max_sessions`、阶段实现版本号共同组成缓存根指纹；
+   - **`eval_rich` 与粗排分数彻底解耦**：`build_ranker_features` 本身不消费 `prerank_*` 列，因此在写入 `eval_rich` 缓存前剥离 `prerank_*` 列，缓存键绑定 `(eval_pre (session, aid) 有序集合 SHA-256, ev_assets_fingerprint)`；缓存命中读取后按 `(session, aid)` 重新贴回当前 `eval_pre` 的最新 `prerank_*` 列（保序验证 1:1），从而彻底解决「候选键相同但粗排分数变了」在 `pass_scores_to_ranker=true` 下的静默脏命中；
+   - **Lookup 时序**：先完成 `eval_pre[qname]` 筛选拿到候选签名，再查 `eval_rich` 缓存；若召回命中而富特征签名失配，直接从持久化 `ev_assets` 恢复资产重建，绝不报错。
+
+2. **P1-4 · 精确固定预算 `min(B, N_recall)` 的截断与补齐规则**
+   - `select_prerank_candidates(scored, topk_per_task, budget=B, exact_budget=True)` 全局统一用于早停、OOF、正式粗排、教师池筛选与蒸馏后重筛：
+     1. 每个任务头在**完整召回池**内按 `(prerank_t desc, aid asc)` 计算名次 $r_t \ge 1$，融合倒数名次 $s_{\text{rrf}} = \sum_t \frac{w_t}{r_t + 5.0}$（权重、平滑常数 `+5.0`、预算 `B` 全程锁定）；
+     2. 先取各头配额入围并集 $U = \{i : \exists t,\; r_t(i) \le K_t\}$；
+     3. 若 $|U| > B$，在 $U$ 内按 `(s_rrf desc, aid asc)` 截断至精确 $B$；若 `exact_budget=True` 且 $|U| < \min(B, N_{\text{recall}})$，从 $U$ 外按同样 `(s_rrf desc, aid asc)` 补齐至精确 $\min(B, N_{\text{recall}})$；
+     4. 日志记录每个头配额候选与正例在截断前后的保留率，以及候选数 P50/P95；早停统一以该固定预算候选集在真实完整 GT 上的 `weighted_coverage@eval_k`（使用 `evaluation.topk`）为准（OOF 传入真实 `main_qs.labels` 按同折与同 inner-val 会话过滤）。
+
+3. **P1-1 / P1-2 / P1-5 · 原资产持久化生命周期 + 完整会话分片端到端对照**
+   - 为 `RetrievalAssets`（4 张 Parquet 矩阵 + `pop.parquet` + `sasrec.pt` + `sasrec_index.npz` + `meta.json`）与 `ItemStats`（`item_stats.parquet`）实现 `save()` / `load()`，彻底杜绝通过重训近似“同一份资产”；
+   - **训练窗教师资产（`teacher_pool: prerank`）**：Stage 1 在 `holdout_fraction > 0` 且 `mode == "kd"` 时，将 `tr_assets` / `tr_stats` 落盘并缓存 `distill_recall` 后立刻释放内存；Stage 2 正式粗排早停完成后，用正式粗排筛 10% 盲测池，按需读回**原训练窗** `tr_assets` / `tr_stats` 构建 `distill_rich` 并随即释放（`sup_only` 跳过教师富特征；`teacher_pool: full` 使用独立缓存键，禁止与 `prerank` 混用）；
+   - **评估窗端到端闭环（`distill.eval_end_to_end: true`）**：Stage 2 落盘 `ev_assets` / `ev_stats`；Stage 3 导出基线指标与预测、完成学生微调并保存 checkpoint 后，释放所有训练/教师/旧评估大表；随后读回原 `ev_assets` / `ev_stats`，对主协议 `val` / `test` 按**完整会话分片**（绝不拆会话）重筛候选、重建富特征、重算池内相对名次并用冻结的精排模型与融合权重打分，跨分片累加各任务命中数与完整 GT 分母（与全表一次计算严格等价），独立导出 `test_distilled_predictions.parquet` 及 `*_distilled_final_*` 指标；
+   - **配置向后兼容**：`distill.mode` 支持 `none / sup_only / kd` 并与 `holdout_fraction` 解耦（`v2_full.yaml` 默认 `mode: none, holdout_fraction: 0.0`）；未显式设 `mode` 时自动兼容旧 `enabled` 布尔键（`True -> kd`, `False -> none`）并打印弃用提示。
+
+### 二、其余纳入 Phase 1 验收的技术修正
+- **P0-1 / P0-2**：`otto.py:110`、`split.py:123`、`sasrec.py:188` 全补 `maintain_order="left"`；`build.py:308–327` `x_sasrec_cos` 验证映射表键唯一、从 `mapped` 直接取键输出并校验键集 1:1 覆盖；`gbdt.py:24–41` 先过滤有正例会话再排序构造 `groups`。
+- **P0-4**：`cold.py:distill` 仅在提供完整 `val_frame` 与 `val_labels` 时跟踪回滚；引入逐 `(session, task)` 教师有效掩码 `[B, C, 3]`（至少 2 条有限值且 `sd > 1e-6`），无有效教师时平滑退化为纯监督且保持梯度尺度；增加 `torch.isfinite(loss)` 与超参校验。
+- **P0-5**：`sasrec.py:302–339` 校验 `item_chunk > 0`，合并用 `min(k, cat_s.size(1))`，按 `best_idx.size(1)` 对齐输出。
+- **HSTU FP32 护栏 & OOV 诊断**：`HSTUBlock` 在 `with torch.amp.autocast("cuda", enabled=False):` 内显式将 `q, k, v` 及偏置转 `.float()` 完成打分、SiLU、mask 归一化与 `attn @ v`，再转回原 dtype；记录训练/评估历史 token、候选、完整正例（已召回/未召回）OOV 比例日志。
+- **共现矩阵真流式分块**：`covisit.py` 用连续会话边界 `ev.slice(s0, s1 - s0)` 替换一次性物化全部分块的 `partition_by` + `list(...)`，保持外层分源分区低内存归约，并将 `v2_full.yaml` `chunk_sessions` 下调至 `200000`。
+- **4 个高 ROI 加购/下单锚点特征**：`hist_log_recency_cart`、`hist_cart_after_order`、`x_last_cart_co`、`x_last_cart_b2b`（严格按观察前缀原始位置判定，缺失 order 视作早于任一真实 cart，无 cart 时为 0）。
+
+### 三、Phase 1 必过回归测试清单
+1. 交错 session + 同秒多事件在 `load_events`（eager/lazy）→ `_query_sessions` → `truncate_sessions` → `build_labels` → `SASRec` 移位目标中严格保序；
+2. 置换候选顺序后 `_sasrec_candidate_cosine` 输出键唯一、覆盖原候选且余弦逐键一致；
+3. LightGBM `_prepare_lgb_group` 在乱序输入下过滤并排序后会话严格连续、组大小与边界完全吻合；
+4. 缓存两大反例：仅改中间第 101 行 `aid/type` 必触发缓存失效；同 `(session, aid)` 键但改变 `prerank_*` 分数时 `pass_scores_to_ranker=true` 必拿到最新粗排分数；
+5. 蒸馏边界：无 `val` 保留更新后权重、单头常量教师屏蔽该头 KL、全无有效教师纯监督正常收敛、非有限教师分被屏蔽；
+6. `SASRec` 小 `item_chunk < k`（如 `item_chunk=1, k=3`）及 `V < k` 与全量一次性 TopK 严格一致；
+7. `HSTUBlock` 高幅度输入（FP16 易溢出场景）下 FP32 护栏输出与梯度严格有限；
+8. 固定预算 `select_prerank_candidates` 严格输出 `min(B, N_recall)`，且端到端分片评估指标与一次性全表评估指标完全一致；
+9. 同 90/10 切分下 `distill.mode`（`none` / `sup_only` / `kd`）端到端闭环冒烟与旧 `enabled` 兼容迁移测试全绿。
+
+---
+
+> **评审结束：`STATUS: CONVERGED`**（基线 `7547b60`，历时 5 轮，共锁定 5 项 P0、5 项 P1 与 3 项 P2 改进；下一步经用户确认后在 `main` 上执行 Phase 1 编码与全套回归验收）。
