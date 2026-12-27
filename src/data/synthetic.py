@@ -1,61 +1,77 @@
+"""Synthetic OTTO-like sessions for tests and CPU demos (no Kaggle download needed).
+
+The generator plants the structures the real pipeline exploits: item clusters,
+sequential co-visitation, revisits, click -> cart -> order funnels and popularity
+drift across the 4-week timeline. Numbers obtained on it only validate software.
+"""
 from __future__ import annotations
 
 import numpy as np
-import pandas as pd
+import polars as pl
 
-EVENT_TYPES = ("clicks", "carts", "orders")
+from src.data.otto import normalize_events
+
+T0 = 1_659_304_800  # OTTO train start (2022-07-31 22:00 UTC), in seconds
 
 
 def generate_synthetic_events(
-    num_sessions: int = 400,
-    num_items: int = 180,
-    min_events: int = 6,
-    max_events: int = 18,
+    n_sessions: int = 20_000,
+    n_items: int = 3_000,
+    n_clusters: int = 60,
+    days: int = 28,
+    mean_length: float = 12.0,
     seed: int = 2026,
-) -> pd.DataFrame:
-    """Generate OTTO-shaped events with cluster preference and conversion chains.
-
-    Columns: session, aid, ts, type.
-    """
-    if num_sessions < 2 or num_items < 20:
-        raise ValueError("num_sessions >= 2 and num_items >= 20 are required")
+) -> pl.DataFrame:
     rng = np.random.default_rng(seed)
-    n_clusters = max(4, min(12, num_items // 15))
-    item_cluster = np.arange(num_items) % n_clusters
-    popularity = rng.zipf(1.35, size=num_items).astype(float)
-    popularity /= popularity.sum()
+    cluster_of = rng.integers(0, n_clusters, size=n_items)
+    members = [np.flatnonzero(cluster_of == c) for c in range(n_clusters)]
+    members = [m if m.size else np.array([c % n_items]) for c, m in enumerate(members)]
+    base_pop = rng.zipf(1.6, size=n_items).astype(float)
+    base_pop = np.minimum(base_pop, 200.0)
+    trend = rng.normal(0.0, 0.08, size=n_items)  # per-day log popularity drift
 
-    rows: list[tuple[int, int, int, str]] = []
-    base_ts = 1_660_000_000
-    for session in range(num_sessions):
-        pref = int(rng.integers(0, n_clusters))
-        n = int(rng.integers(min_events, max_events + 1))
-        ts = base_ts + session * 1000
-        previous_aid: int | None = None
-        carted: set[int] = set()
-
-        for step in range(n):
-            if previous_aid is not None and rng.random() < 0.28:
-                aid = previous_aid
+    sessions, aids, tss, types = [], [], [], []
+    starts = np.sort(rng.uniform(0, days * 86400 - 3600, size=n_sessions)).astype(np.int64)
+    for sid, start in enumerate(starts):
+        day = start / 86400.0
+        n_interest = 1 + int(rng.random() < 0.3)
+        interests = rng.choice(n_clusters, size=n_interest, replace=False)
+        length = max(2, int(rng.geometric(1.0 / mean_length)))
+        length = min(length, 120)
+        ts = int(T0 + start)
+        visited: list[int] = []
+        carted: list[int] = []
+        for _ in range(length):
+            if visited and rng.random() < 0.35:
+                aid = int(visited[-1 - int(rng.integers(0, min(len(visited), 5)))])
             else:
-                same_cluster = np.flatnonzero(item_cluster == pref)
-                if rng.random() < 0.82:
-                    p = popularity[same_cluster]
-                    p = p / p.sum()
-                    aid = int(rng.choice(same_cluster, p=p))
+                cluster = int(interests[rng.integers(0, n_interest)])
+                pool = members[cluster]
+                if visited and rng.random() < 0.5:
+                    # sequential neighbour inside the cluster -> co-visitation signal
+                    prev = visited[-1]
+                    pos = int(np.searchsorted(pool, prev))
+                    aid = int(pool[(pos + int(rng.integers(1, 3))) % pool.size])
                 else:
-                    aid = int(rng.choice(num_items, p=popularity))
-
-            r = rng.random()
-            if aid in carted and r < 0.25:
-                event_type = "orders"
-            elif r < 0.20 + 0.05 * (step / max(n - 1, 1)):
-                event_type = "carts"
-                carted.add(aid)
-            else:
-                event_type = "clicks"
-            rows.append((session, aid, ts, event_type))
-            previous_aid = aid
-            ts += int(rng.integers(2, 90))
-
-    return pd.DataFrame(rows, columns=["session", "aid", "ts", "type"])
+                    w = base_pop[pool] * np.exp(trend[pool] * day)
+                    aid = int(rng.choice(pool, p=w / w.sum()))
+            etype = 0
+            if visited.count(aid) >= 1 and rng.random() < 0.25:
+                etype = 1
+                carted.append(aid)
+            sessions.append(sid)
+            aids.append(aid)
+            tss.append(ts)
+            types.append(etype)
+            visited.append(aid)
+            ts += int(rng.exponential(45.0)) + (int(rng.exponential(3600)) if rng.random() < 0.03 else 0)
+        if carted and rng.random() < 0.45:
+            n_order = int(rng.integers(1, len(set(carted)) + 1))
+            for aid in rng.choice(np.array(sorted(set(carted))), size=n_order, replace=False):
+                sessions.append(sid)
+                aids.append(int(aid))
+                tss.append(ts)
+                types.append(2)
+            ts += 5
+    frame = pl.DataFrame({"session": sessions, "aid": aids, "ts": tss, "type": types})
+    return normalize_events(frame)

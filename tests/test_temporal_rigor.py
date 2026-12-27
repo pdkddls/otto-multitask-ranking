@@ -1,148 +1,207 @@
-import json
+from __future__ import annotations
 
-import pandas as pd
+from pathlib import Path
 
-from src.data.otto import filter_queries_after_cut, global_temporal_session_split, load_otto_events, temporal_session_split
-from src.retrieval.covisitation import CovisitationRecall
-from src.retrieval.merge import merge_recall_frames
-from src.training.dataset import ItemVocab, downsample_negatives
+import numpy as np
+import polars as pl
+import pytest
 
-
-def test_otto_millisecond_timestamp_is_normalized_to_seconds(tmp_path) -> None:
-    path = tmp_path / "tiny.jsonl"
-    row = {
-        "session": 1,
-        "events": [
-            {"aid": 10, "ts": 1661200010000, "type": "clicks"},
-            {"aid": 11, "ts": 1661200070000, "type": "clicks"},
-        ],
-    }
-    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
-    events = load_otto_events(path)
-    assert events["ts"].tolist() == [1661200010, 1661200070]
-    covis = CovisitationRecall(max_neighbors=10).fit(events)
-    # One minute apart with a one-hour decay constant should remain strong.
-    assert covis.neighbors[10][11] > 0.98
+from src.data.otto import load_events, normalize_events
+from src.data.split import _query_sessions, build_labels, build_windows, truncate_sessions
+from src.data.synthetic import T0, generate_synthetic_events
+from src.evaluation.metrics import (
+    candidate_coverage,
+    evaluate_ranking,
+    finalize_ranking_metrics,
+    ranking_hits_per_task,
+    recall_at_k,
+)
+from src.features.build import ItemStats
+from src.retrieval.sasrec import ITEM_OFFSET, OOV_IDX, ItemIndex, _build_session_arrays
 
 
-def test_global_temporal_split_assigns_sessions_and_filters_query_time() -> None:
-    rows = []
-    for session in range(30):
-        start = 1_000_000 + session * 100
-        # A few sessions deliberately cross the cut in wall-clock time.
-        duration = 160 if session in {8, 9, 20, 21} else 20
-        rows.extend(
-            [
-                (session, session + 1, start, "clicks"),
-                (session, session + 2, start + duration // 2, "clicks"),
-                (session, session + 3, start + duration, "carts"),
-            ]
-        )
-    events = pd.DataFrame(rows, columns=["session", "aid", "ts", "type"])
-    train, val, test, stats = global_temporal_session_split(events, 0.2, 0.2)
-    assert set(train["session"]).isdisjoint(set(val["session"]))
-    assert set(train["session"]).isdisjoint(set(test["session"]))
-    assert set(val["session"]).isdisjoint(set(test["session"]))
-    assert len(train["session"].unique()) + len(val["session"].unique()) + len(test["session"].unique()) == 30
-    assert train["ts"].max() < stats["validation_cut_ts"]
-    val_h, val_f = temporal_session_split(val, 0.3)
-    val_h, val_f, _ = filter_queries_after_cut(val_h, val_f, stats["validation_cut_ts"])
-    if not val_h.empty:
-        assert (val_h.groupby("session")["ts"].max() >= stats["validation_cut_ts"]).all()
-        assert set(val_h["session"]) == set(val_f["session"])
-        history_end = val_h.groupby("session")["ts"].max()
-        future_start = val_f.groupby("session")["ts"].min()
-        assert (future_start >= history_end).all()
-
-
-def test_oov_is_not_padding() -> None:
-    history = pd.DataFrame({"aid": [10, 11]})
-    candidates = pd.DataFrame({"aid": [11, 12]})
-    vocab = ItemVocab.build(history, candidates)
-    assert vocab.encode(999999) == 1
-    assert vocab.encode(10) >= 2
-    assert vocab.encode(999999) != ItemVocab.PAD_IDX
-
-
-def test_negative_sampling_is_session_aware() -> None:
-    rows = []
-    for session in [1, 2]:
-        rows.append((session, 1, 1))
-        for aid in range(2, 22):
-            rows.append((session, aid, 0))
-    frame = pd.DataFrame(rows, columns=["session", "aid", "y_any"])
-    sampled = downsample_negatives(frame, ratio=3, seed=7, min_negatives_per_session=2)
-    counts = sampled.groupby("session")["y_any"].agg(["sum", "count"])
-    assert counts.loc[1, "sum"] == 1 and counts.loc[2, "sum"] == 1
-    # 1 positive + 3 negatives per session.
-    assert counts.loc[1, "count"] == 4 and counts.loc[2, "count"] == 4
-
-
-def test_merge_keeps_empty_recall_channel_schema() -> None:
-    history = pd.DataFrame({"session": [1], "aid": [10], "score_history": [1.0]})
-    empty_w2v = pd.DataFrame(columns=["session", "aid", "score_w2v"])
-    merged = merge_recall_frames([history, empty_w2v], topk=10)
-    assert "score_w2v" in merged.columns
-    assert "norm_score_w2v" in merged.columns
-    assert float(merged.loc[0, "score_w2v"]) == 0.0
-
-
-def test_same_timestamp_event_order_is_preserved_for_transition_recall(tmp_path) -> None:
-    path = tmp_path / "same_second.jsonl"
-    row = {
-        "session": 7,
-        "events": [
-            {"aid": 30, "ts": 1661200010000, "type": "clicks"},
-            {"aid": 10, "ts": 1661200010000, "type": "carts"},
-        ],
-    }
-    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
-    events = load_otto_events(path)
-    assert events["aid"].tolist() == [30, 10]
-    from src.retrieval.transition import TransitionRecall
-    model = TransitionRecall(max_neighbors=10).fit(events)
-    assert 10 in model.neighbors[("clicks", "carts", 30)]
-
-
-def test_rough_oof_excludes_prior_start_blocks_that_end_in_the_future(monkeypatch) -> None:
-    """A session in an earlier start-time block is not trainable until it ends."""
-    import src.pipeline as pipeline
-
-    frame = pd.DataFrame(
-        [
-            # Fold 1 contains one short session and one long session. The long
-            # session overlaps the start of fold 2 and must not train its ranker.
-            (1, 101, 1, 100, 150, 1, 0, 0),
-            (10, 110, 1, 100, 250, 1, 0, 0),
-            (2, 102, 2, 200, 280, 0, 1, 0),
-            (3, 103, 3, 300, 350, 0, 0, 1),
-        ],
-        columns=[
-            "session", "aid", "_meta_oof_fold", "_meta_query_start_ts",
-            "_meta_session_end_ts", "y_clicks", "y_carts", "y_orders",
-        ],
+def test_normalize_events_ms_to_seconds_and_stable_order() -> None:
+    df = pl.DataFrame(
+        {
+            "session": [1, 1, 1],
+            "aid": [10, 20, 30],
+            "ts": [1_660_000_000_100, 1_660_000_000_900, 1_660_000_005_000],
+            "type": ["clicks", "orders", "carts"],
+        }
     )
-    fitted_session_sets = []
+    out = normalize_events(df)
+    assert out["ts"].to_list() == [1_660_000_000, 1_660_000_000, 1_660_000_005]
+    assert out["aid"].to_list() == [10, 20, 30]
+    assert out["type"].to_list() == [0, 2, 1]
 
-    def fake_make_rankers(prior, feature_cols, rough_cfg, seed):
-        fitted_session_sets.append(set(prior["session"].astype(int).tolist()))
-        return {"stub": object()}
 
-    def fake_score_select(current, rankers, topk):
-        out = current.copy()
-        out["rough_score"] = 1.0
-        return out, ["rough_score"], {"clicks": "rough_score", "carts": "rough_score", "orders": "rough_score"}
+def test_build_windows_strict_temporal_isolation() -> None:
+    events = generate_synthetic_events(n_sessions=600, n_items=150, n_clusters=8, days=28, seed=7)
+    cfg = {
+        "seed": 7,
+        "split": {
+            "day_seconds": 86400,
+            "train_window": {"asset_end_day": 14, "query_start_day": 14, "query_end_day": 21},
+            "eval_window": {"asset_end_day": 21, "query_start_day": 21, "query_end_day": 28},
+            "train_query_fraction": 1.0,
+            "eval_query_fraction": 1.0,
+            "val_share": 0.5,
+            "truncation": "random",
+            "eval_protocols": ["random", "fraction"],
+        },
+    }
+    windows = build_windows(events, cfg)
+    tr, ev = windows["train"], windows["eval"]
 
-    monkeypatch.setattr(pipeline, "_make_rough_rankers", fake_make_rankers)
-    monkeypatch.setattr(pipeline, "_score_and_select_rough", fake_score_select)
-    selected, score_cols = pipeline._build_time_oof_rough_training_frame(
-        frame,
-        feature_cols=["some_feature"],
-        rough_cfg={"topk": 5},
-        seed=1,
+    assert int(tr.assets["ts"].max()) < tr.asset_end_ts
+    assert int(tr.query_sets["train"].history["ts"].min()) >= tr.asset_end_ts
+    assert int(ev.assets["ts"].max()) < ev.asset_end_ts
+    assert int(ev.query_sets["val"].history["ts"].min()) >= ev.asset_end_ts
+    assert int(ev.query_sets["test"].history["ts"].min()) >= ev.asset_end_ts
+
+    val_s = set(ev.query_sets["val"].history["session"].unique().to_list())
+    test_s = set(ev.query_sets["test"].history["session"].unique().to_list())
+    assert val_s and test_s and val_s.isdisjoint(test_s)
+    assert "val_fraction" in ev.query_sets and "test_fraction" in ev.query_sets
+
+
+def test_build_labels_kaggle_definition() -> None:
+    future = pl.DataFrame(
+        {
+            "session": [1, 1, 1, 1, 1],
+            "aid": [10, 20, 30, 30, 40],
+            "ts": [100, 101, 102, 103, 104],
+            "type": [0, 0, 1, 1, 2],
+        },
+        schema={"session": pl.Int32, "aid": pl.Int32, "ts": pl.Int32, "type": pl.Int8},
     )
+    labels = build_labels(future)
+    clicks = labels.filter(pl.col("y_clicks") == 1)["aid"].to_list()
+    carts = labels.filter(pl.col("y_carts") == 1)["aid"].to_list()
+    orders = labels.filter(pl.col("y_orders") == 1)["aid"].to_list()
+    # Only the FIRST future click counts; all unique carts and orders count.
+    assert clicks == [10]
+    assert carts == [30]
+    assert orders == [40]
 
-    assert fitted_session_sets[0] == {1}
-    assert fitted_session_sets[1] == {1, 10, 2}
-    assert "rough_score" in selected.columns
-    assert score_cols == ["rough_score"]
+
+def test_item_stats_fixed_window_scale_invariance() -> None:
+    # Adding older events (>7 days before cut) must not change 7d / 1d stats.
+    cut = T0 + 21 * 86400
+    recent = pl.DataFrame(
+        {"session": [1, 2], "aid": [5, 5], "ts": [cut - 3600, cut - 2 * 86400], "type": [0, 2]},
+        schema={"session": pl.Int32, "aid": pl.Int32, "ts": pl.Int32, "type": pl.Int8},
+    )
+    older = pl.DataFrame(
+        {"session": [99], "aid": [5], "ts": [cut - 10 * 86400], "type": [0]},
+        schema={"session": pl.Int32, "aid": pl.Int32, "ts": pl.Int32, "type": pl.Int8},
+    )
+    s_short = ItemStats.fit(recent, cut).table.sort("aid")
+    s_long = ItemStats.fit(pl.concat([older, recent]), cut).table.sort("aid")
+    assert s_short.equals(s_long)
+
+
+def test_metrics_tie_break_and_non_finite_guard() -> None:
+    labels = pl.DataFrame(
+        {"session": [1], "aid": [11], "y_clicks": [1], "y_carts": [0], "y_orders": [0]},
+        schema={"session": pl.Int32, "aid": pl.Int32, "y_clicks": pl.Int8, "y_carts": pl.Int8, "y_orders": pl.Int8},
+    )
+    preds = pl.DataFrame(
+        {"session": [1, 1, 1], "aid": [12, 11, 10], "s": [1.0, 1.0, 1.0]},
+        schema={"session": pl.Int32, "aid": pl.Int32, "s": pl.Float32},
+    )
+    # Tie-break is aid ascending -> top-1 picks aid 10, top-2 picks [10, 11].
+    assert recall_at_k(preds, labels, "s", "clicks", k=1) == 0.0
+    assert recall_at_k(preds, labels, "s", "clicks", k=2) == 1.0
+
+    bad = preds.with_columns(pl.lit(float("nan"), pl.Float32).alias("s"))
+    with pytest.raises(FloatingPointError):
+        evaluate_ranking(bad, labels, {"clicks": "s", "carts": "s", "orders": "s"}, k=2)
+    cov = candidate_coverage(preds, labels, k=2)
+    assert cov["coverage@2_clicks"] == 1.0
+
+
+def test_same_second_interleaved_sessions_preserve_order_and_oov_spacing(tmp_path: Path) -> None:
+    # Interleaved sessions with identical timestamps: order of aids within the same second must survive
+    # parquet lazy load (max_sessions) -> _query_sessions -> truncate_sessions -> build_labels -> SASRec.
+    rows = [
+        (10, 100, 1_700_000_000, 0),
+        (20, 200, 1_700_000_000, 0),
+        (10, 101, 1_700_000_000, 0),
+        (20, 201, 1_700_000_000, 0),
+        (10, 999, 1_700_000_000, 0),  # rare OOV item in the middle
+        (10, 102, 1_700_000_000, 0),
+        (20, 202, 1_700_000_000, 1),
+        (30, 300, 1_700_000_000, 0),
+    ]
+    raw = pl.DataFrame(
+        rows,
+        schema={"session": pl.Int32, "aid": pl.Int32, "ts": pl.Int32, "type": pl.Int8},
+        orient="row",
+    )
+    pq = tmp_path / "interleaved.parquet"
+    raw.write_parquet(pq)
+
+    loaded = load_events(pq, max_sessions=2)
+    assert loaded.filter(pl.col("session") == 10)["aid"].to_list() == [100, 101, 999, 102]
+    assert loaded.filter(pl.col("session") == 20)["aid"].to_list() == [200, 201, 202]
+
+    qs = _query_sessions(loaded, start_ts=1_700_000_000, end_ts=1_700_000_010)
+    assert qs.filter(pl.col("session") == 10)["aid"].to_list() == [100, 101, 999, 102]
+
+    hist, fut = truncate_sessions(qs, mode="fraction", holdout_fraction=0.5, min_history=2)
+    assert hist.filter(pl.col("session") == 10)["aid"].to_list() == [100, 101]
+    assert fut.filter(pl.col("session") == 10)["aid"].to_list() == [999, 102]
+    lab = build_labels(fut)
+    assert lab.filter((pl.col("session") == 10) & (pl.col("y_clicks") == 1))["aid"].to_list() == [999]
+
+    # SASRec array builder must keep OOV item 999 as OOV_IDX instead of stitching 101 -> 102.
+    idx = ItemIndex.fit(
+        pl.DataFrame(
+            {"session": [1, 1, 2, 2, 3, 3], "aid": [100, 100, 101, 101, 102, 102], "ts": [1] * 6, "type": [0] * 6},
+            schema={"session": pl.Int32, "aid": pl.Int32, "ts": pl.Int32, "type": pl.Int8},
+        ),
+        min_count=2,
+    )
+    sids, items_arr, _ = _build_session_arrays(qs.filter(pl.col("session") == 10), idx, max_len=6, min_len=2)
+    assert sids.tolist() == [10]
+    seq = items_arr[0, :4].tolist()
+    assert seq[2] == OOV_IDX
+    assert all(tok >= ITEM_OFFSET for tok in (seq[0], seq[1], seq[3]))
+
+
+def test_chunked_metric_accumulation_matches_full_eval() -> None:
+    rng = np.random.default_rng(42)
+    # Include session 99 with GT labels but zero recalled candidates to test denominator parity.
+    cands = pl.DataFrame(
+        {
+            "session": np.repeat(np.arange(1, 11, dtype=np.int32), 6),
+            "aid": np.tile(np.arange(1, 7, dtype=np.int32), 10),
+            "s_clicks": rng.standard_normal(60).astype(np.float32),
+            "s_carts": rng.standard_normal(60).astype(np.float32),
+            "s_orders": rng.standard_normal(60).astype(np.float32),
+        }
+    )
+    labels = pl.DataFrame(
+        {
+            "session": [1, 2, 3, 5, 7, 9, 99],
+            "aid": [1, 2, 3, 4, 5, 6, 1],
+            "y_clicks": [1, 1, 0, 1, 0, 1, 1],
+            "y_carts": [0, 1, 1, 0, 1, 0, 1],
+            "y_orders": [1, 0, 1, 1, 0, 1, 1],
+        },
+        schema={"session": pl.Int32, "aid": pl.Int32, "y_clicks": pl.Int8, "y_carts": pl.Int8, "y_orders": pl.Int8},
+    )
+    scols = {"clicks": "s_clicks", "carts": "s_carts", "orders": "s_orders"}
+    full_m = evaluate_ranking(cands, labels, scols, k=3, prefix="p_")
+    hits = {"clicks": 0, "carts": 0, "orders": 0}
+    for s0 in range(1, 11, 3):
+        s1 = s0 + 3
+        sub = cands.filter((pl.col("session") >= s0) & (pl.col("session") < s1))
+        lab = labels.filter((pl.col("session") >= s0) & (pl.col("session") < s1))
+        h = ranking_hits_per_task(sub, lab, scols, k=3)
+        for t in hits:
+            hits[t] += h[t]
+    chunk_m = finalize_ranking_metrics(hits, labels, k=3, prefix="p_")
+    for k_name, v in full_m.items():
+        assert abs(chunk_m[k_name] - v) < 1e-12
